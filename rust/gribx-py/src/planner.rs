@@ -136,7 +136,10 @@ fn probe_system_memory(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
     mem_info_override=None,
     path=None,
 ))]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "PyO3 entry point mirrors Python plan_io_budget keyword signature"
+)]
 fn plan_io_budget<'py>(
     py: Python<'py>,
     message_count: usize,
@@ -236,7 +239,10 @@ fn plan_io_budget<'py>(
     mem_info_override=None,
     low_ram_ceiling_bytes=None,
 ))]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "PyO3 entry point mirrors Python plan_worker_pool keyword signature"
+)]
 fn plan_worker_pool<'py>(
     py: Python<'py>,
     task_count: Option<usize>,
@@ -321,7 +327,10 @@ fn plan_worker_pool<'py>(
     extra_private_bytes=0,
     max_wavefront_bytes=None,
 ))]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "PyO3 entry point mirrors Python adjust_io_wavefront keyword signature"
+)]
 fn adjust_io_wavefront(
     py: Python<'_>,
     current_wave_rows: usize,
@@ -377,7 +386,10 @@ fn adjust_io_wavefront(
     low_ram_ceiling_bytes=None,
     max_wavefront_bytes=None,
 ))]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "PyO3 entry point mirrors Python _push_resource_budget keyword signature"
+)]
 fn _push_resource_budget(
     max_mem_bytes: Option<u128>,
     num_workers: Option<usize>,

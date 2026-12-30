@@ -28,7 +28,10 @@ pub fn encode_j2k_u32(
 }
 
 /// Encode with optional explicit tile size `(xtsiz, ytsiz)` and uniform precinct exponents `(ppx, ppy)`.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "J2K encoder exposes sample slice, image dimensions, bit depth, lossy/ratio settings, tile size, and precinct exponents"
+)]
 pub(crate) fn encode_j2k_u32_with_options(
     samples: &[u32],
     width: usize,

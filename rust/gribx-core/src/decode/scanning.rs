@@ -193,7 +193,10 @@ fn fill_constant_with_bitmap<T: FloatSlot>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "monomorphized hot-path simple unpacker takes pre-hoisted scaling factors, bitmap, and typed destination slice"
+)]
 fn unpack_simple_bitmap_typed<T: FloatSlot, const UNIT_D: bool>(
     packed: &[u8],
     bmp: &[u8],
@@ -248,7 +251,6 @@ fn unpack_simple_bitmap_typed<T: FloatSlot, const UNIT_D: bool>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn dispatch_unpack_simple_typed(
     packed: &[u8],
     width: usize,
@@ -300,7 +302,10 @@ fn dispatch_unpack_simple_typed(
 }
 
 /// Unpack WMO simple-packed bits directly into `OutputSlice`, applying optional bitmap in-place.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public simple-packing unpacker takes packed bytes, bit width, scaling factors, optional bitmap, and output slice"
+)]
 pub fn unpack_simple_into(
     packed: &[u8],
     bpv: u8,
@@ -548,7 +553,10 @@ fn unpack_simple_typed<T: FloatSlot, const UNIT_D: bool>(
 }
 
 /// Scale signed integer values directly into `out[..n_points]`, applying optional bitmap in-place.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "applies GRIB scaling, missing-sentinel handling, and optional bitmap to unpacked i64 samples in place"
+)]
 pub fn apply_scaled_i64_with_bitmap(
     ints: &[i64],
     bin_scale: f64,
@@ -691,7 +699,10 @@ pub fn apply_scaled_i64_with_bitmap(
 }
 
 /// Scale `i128` values (`33..=64`-bit wide paths using `i128::MIN` sentinel) into `out[..n_points]`.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "applies GRIB scaling, missing-sentinel handling, and optional bitmap to unpacked i128 samples in place"
+)]
 pub fn apply_scaled_i128_with_bitmap(
     ints: &[i128],
     bin_scale: f64,

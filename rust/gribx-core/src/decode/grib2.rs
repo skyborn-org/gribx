@@ -608,7 +608,10 @@ pub(crate) enum ComplexInts {
 }
 
 impl ComplexInts {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "complex-packing sample sink applies GRIB2 scaling, missing-value management, and bitmap directly into output"
+    )]
     pub(crate) fn apply_scaled_with_bitmap(
         &self,
         bin_scale: f64,
@@ -759,7 +762,10 @@ fn parse_complex_header(
 }
 
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "GRIB2 complex group metadata reader passes unpacked template parameters and bit cursors without allocating a wrapper"
+)]
 fn read_next_group_meta(
     group_idx: usize,
     ngroups: usize,
@@ -1711,7 +1717,10 @@ mod tests {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test fixture builder exposes raw GRIB2 complex-packing template fields and spatial-differencing parameters"
+    )]
     fn build_complex_msg_raw(
         drt: u16,
         missing_mgmt: u8,

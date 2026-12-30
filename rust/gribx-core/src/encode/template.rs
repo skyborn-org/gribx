@@ -772,7 +772,10 @@ fn parse_data_time_hms(dt: u32) -> Result<(u8, u8, u8), EncodeError> {
     Ok((hh as u8, mm as u8, ss as u8))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "writes GRIB2 PDT statistical time-range octets from explicit calendar components and WMO code table fields"
+)]
 fn write_statistical_block(
     dst: &mut [u8],
     eff_year: i64,

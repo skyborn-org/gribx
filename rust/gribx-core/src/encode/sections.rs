@@ -1071,7 +1071,10 @@ pub fn build_section1(spec: &Grib2EncodeSpec) -> Vec<u8> {
     s1
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "constructs GRIB2 Section 3 lat/lon header directly from WMO GDT geometry, bounds, increments, and scan flags"
+)]
 fn build_latlon_section3_base(
     sec_len: usize,
     gdt: u16,
@@ -1131,7 +1134,10 @@ fn build_latlon_section3_base(
     Ok(s3)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "writes common GRIB2 Section 3 lat/lon octets from grid dimensions, corner coordinates, increments, and flags"
+)]
 fn write_latlon_common(
     sec3: &mut [u8],
     ni_raw: u32,

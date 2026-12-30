@@ -692,7 +692,10 @@ fn find_next_grib_magic(
     Ok(None)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "GRIB1 seek scanner passes file handle, byte offsets, registry, interner, and metadata cache without extra allocations"
+)]
 fn scan_one_grib1_seek(
     file: &File,
     msg_start: u64,
@@ -879,7 +882,10 @@ fn scan_one_grib1_seek(
     )))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "GRIB2 seek scanner passes file handle, byte offsets, discipline, registry, interner, and metadata cache"
+)]
 fn scan_one_grib2_seek(
     file: &File,
     msg_start: u64,
@@ -1169,7 +1175,10 @@ fn build_grib2_filter_keys(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "populates interned filter key map directly from parsed GRIB metadata fields and optional level/MD5 attributes"
+)]
 fn build_filter_keys(
     meta: &crate::header::SubmessageMeta,
     discipline: u8,
@@ -4077,7 +4086,10 @@ fn lookup_grib1_type_of_level(
     None
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "resolves GRIB1 parameter identity from registry using centre, sub-centre, table version, level, and target key overrides"
+)]
 fn lookup_grib1_param(
     reg: &Registry,
     centre: i64,
@@ -4125,7 +4137,10 @@ fn lookup_grib1_param(
     None
 }
 
-#[allow(clippy::type_complexity)]
+#[expect(
+    clippy::type_complexity,
+    reason = "returns the 6-tuple of optional GRIB2 first/second fixed-surface (type, scale, value) fields"
+)]
 fn surface_fields_with_bottom_for_type_of_level(
     tol: Option<&str>,
     level: f64,
@@ -6301,7 +6316,10 @@ fn run_single_pass_streaming_passthrough(
 }
 
 /// Zero-decode parallel `pread` writer: each Rayon worker owns one reusable 2 MiB buffer.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "passthrough pread writer driver takes source files, output groups, concurrency, compression, and progress state"
+)]
 fn run_passthrough_pread_writers(
     src_files: &[FilterSrc],
     groups: &[(PathBuf, Vec<MessageWriteJob>)],
@@ -6417,7 +6435,10 @@ fn run_passthrough_pread_writers(
 }
 
 /// Bounded-wavefront (`<= 48 MiB`) parallel mutating filter & repack writer.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mutating wavefront writer driver takes source files, output groups, registry, wavefront/compression options, and progress state"
+)]
 fn run_mutating_wavefront_writers(
     src_files: &[FilterSrc],
     groups: &[(PathBuf, Vec<MessageWriteJob>)],
@@ -7260,7 +7281,10 @@ fn resize_sec4_vertical_tail_if_needed(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "applies GRIB2 parameter mutation in place using mutable message buffer, section span, cached PDT layout, and registry"
+)]
 fn apply_grib2_param_mutation(
     msg: &mut Vec<u8>,
     s4_span: &mut SectionSpan,
@@ -7330,7 +7354,6 @@ fn apply_grib2_param_mutation(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn encode_grib2_fixed_surface_slot(
     ps: u8,
     s4: &mut [u8],
@@ -8534,7 +8557,10 @@ pub fn compare_grib_files_with_progress(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "compares one paired message using both source files, paths, scanned metadata, key interners, and comparison config"
+)]
 fn compare_single_message(
     msg_index: usize,
     l_file: &FilterSrc,

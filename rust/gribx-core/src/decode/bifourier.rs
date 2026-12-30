@@ -425,7 +425,10 @@ impl FloatSlot for f64 {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "hot-path bifourier spectral unpacker takes pre-validated scaling, truncation, and buffer slices"
+)]
 fn decode_bifourier_typed<T: FloatSlot, const UNIT_D: bool>(
     h_slice: &[u8],
     l_slice: &[u8],
@@ -501,7 +504,6 @@ fn decode_bifourier_typed<T: FloatSlot, const UNIT_D: bool>(
 }
 
 /// Decode GRIB2 Template `5.53` (`bifourier_complex`).
-#[allow(clippy::too_many_arguments)]
 pub fn decode_grib2_bifourier_complex(
     data: &[u8],
     tpl: &[u8],

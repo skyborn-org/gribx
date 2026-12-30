@@ -587,7 +587,10 @@ pub(crate) fn default_gaussian_lon_last(
     raw.rem_euclid(360.0)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "computes lat/lon grid increments from explicit dimensions, corner coordinates, optional di/dj overrides, and scan direction"
+)]
 pub(crate) fn compute_latlon_increments(
     ni: u32,
     nj: u32,
