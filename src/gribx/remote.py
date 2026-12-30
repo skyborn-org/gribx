@@ -8581,6 +8581,7 @@ class RemoteGribIndex:
         self._metas: list[dict[str, Any]] | None = metas
         self._grid_prefixes: dict[str, tuple[bytes, int]] = dict(grid_prefixes or {})
         self._grid_coords_cache: dict[str, dict[str, Any]] = {}
+        self._cache_lock = threading.Lock()
         self._max_prefix_cache_entries = max(0, int(max_prefix_cache_entries))
         self._max_prefix_cache_bytes = max(0, int(max_prefix_cache_bytes))
         self._msg_prefixes: OrderedDict[int, bytes] = OrderedDict()
@@ -8651,9 +8652,10 @@ class RemoteGribIndex:
     def grid_coordinates(self, idx: int) -> dict[str, Any]:
         meta = self.meta_one(idx)
         grid_key = normalize_usable_grid_md5(meta.get("md5GridSection")) or f"msg_{idx}"
-        cached = self._grid_coords_cache.get(grid_key)
-        if cached is not None:
-            return cached
+        with self._cache_lock:
+            cached = self._grid_coords_cache.get(grid_key)
+            if cached is not None:
+                return cached
         prefix_entry = self._grid_prefixes.get(grid_key)
         if prefix_entry is not None:
             hdr, sub = prefix_entry
@@ -8677,7 +8679,11 @@ class RemoteGribIndex:
             sub_index=sub,
         )
         coords = dict(info["grid_coords"])
-        self._grid_coords_cache[grid_key] = coords
+        with self._cache_lock:
+            existing = self._grid_coords_cache.get(grid_key)
+            if existing is not None:
+                return existing
+            self._grid_coords_cache[grid_key] = coords
         return coords
 
     def raw_message_bytes(self, idx: int) -> bytes:
@@ -8775,10 +8781,11 @@ class RemoteGribIndex:
         )
 
     def _get_msg_prefix(self, idx: int) -> bytes | None:
-        cached = self._msg_prefixes.get(idx)
-        if cached is not None:
-            self._msg_prefixes.move_to_end(idx)
-        return cached
+        with self._cache_lock:
+            cached = self._msg_prefixes.get(idx)
+            if cached is not None:
+                self._msg_prefixes.move_to_end(idx)
+            return cached
 
     def _put_msg_prefix(self, idx: int, prefix: bytes) -> None:
         if self._max_prefix_cache_entries <= 0 or self._max_prefix_cache_bytes <= 0:
@@ -8786,17 +8793,18 @@ class RemoteGribIndex:
         pref_len = len(prefix)
         if pref_len > self._max_prefix_cache_bytes:
             return
-        existing = self._msg_prefixes.pop(idx, None)
-        if existing is not None:
-            self._msg_prefixes_bytes -= len(existing)
-        while self._msg_prefixes and (
-            len(self._msg_prefixes) >= self._max_prefix_cache_entries
-            or self._msg_prefixes_bytes + pref_len > self._max_prefix_cache_bytes
-        ):
-            _, evicted = self._msg_prefixes.popitem(last=False)
-            self._msg_prefixes_bytes -= len(evicted)
-        self._msg_prefixes[idx] = prefix
-        self._msg_prefixes_bytes += pref_len
+        with self._cache_lock:
+            existing = self._msg_prefixes.pop(idx, None)
+            if existing is not None:
+                self._msg_prefixes_bytes -= len(existing)
+            while self._msg_prefixes and (
+                len(self._msg_prefixes) >= self._max_prefix_cache_entries
+                or self._msg_prefixes_bytes + pref_len > self._max_prefix_cache_bytes
+            ):
+                _, evicted = self._msg_prefixes.popitem(last=False)
+                self._msg_prefixes_bytes -= len(evicted)
+            self._msg_prefixes[idx] = prefix
+            self._msg_prefixes_bytes += pref_len
 
     def _ensure_prefixes(self, unique_indices: Sequence[int]) -> dict[int, bytes]:
         prefixes: dict[int, bytes] = {}
@@ -8919,11 +8927,11 @@ class RemoteGribIndex:
         decoded_by_idx: dict[int, Any] = {}
 
         if sliced_indices:
-            fetched_slices: dict[int, list[tuple[dict[str, Any], bytes]]] = {
-                idx: [] for idx in sliced_indices
+            fetched_slots: dict[int, list[tuple[dict[str, Any], bytes] | None]] = {
+                idx: [None] * len(per_msg_plans[idx]) for idx in sliced_indices
             }
             for (idx, slice_j), buf in cached_slices.items():
-                fetched_slices[idx].append((per_msg_plans[idx][slice_j], buf))
+                fetched_slots[idx][slice_j] = (per_msg_plans[idx][slice_j], buf)
 
             if all_spans:
                 src = self._require_source()
@@ -8950,13 +8958,16 @@ class RemoteGribIndex:
                         idx, slice_j = span_id_map[sid]
                         rel = int(it["rel_offset"])
                         ln = int(it["length"])
-                        fetched_slices[idx].append((per_msg_plans[idx][slice_j], buf[rel : rel + ln]))
+                        fetched_slots[idx][slice_j] = (per_msg_plans[idx][slice_j], buf[rel : rel + ln])
 
             for idx in sliced_indices:
                 _, _, sub = self._entries[idx]
+                ordered_slices = [slot for slot in fetched_slots[idx] if slot is not None]
+                if len(ordered_slices) != len(per_msg_plans[idx]):
+                    raise RuntimeError(f"incomplete fetched byte slices for message index {idx}")
                 row = _rs_decode_sliced_payload(
                     prefixes[idx],
-                    fetched_slices[idx],
+                    ordered_slices,
                     norm_ranges,
                     dtype=dtype,
                     missing_value=missing_value,
@@ -9031,10 +9042,15 @@ class RemoteGribIndex:
     ) -> Any:
         import numpy as np
 
-        pts_arr = np.asarray(point_indices, dtype=np.int64)
-        if pts_arr.ndim != 1:
-            raise ValueError(f"point_indices must be 1-D, got shape {pts_arr.shape}")
-        if pts_arr.size > 0 and int(pts_arr.min()) < 0:
+        raw_pts = np.asarray(point_indices)
+        if raw_pts.ndim != 1:
+            raise ValueError(f"point_indices must be 1-D, got shape {raw_pts.shape}")
+        if raw_pts.dtype == np.dtype(bool) or (
+            raw_pts.size > 0 and not np.issubdtype(raw_pts.dtype, np.integer)
+        ):
+            raise TypeError("flat_indices entries must be integers")
+        pts_arr = raw_pts.astype(np.int64, copy=False)
+        if pts_arr.size > 0 and int(np.min(pts_arr)) < 0:
             bad = int(pts_arr[pts_arr < 0][0])
             raise ValueError(f"flat_indices entries must be non-negative, got {bad}")
 

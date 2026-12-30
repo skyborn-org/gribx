@@ -9,6 +9,7 @@ import pickle
 import sys
 import threading
 import types
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -1738,6 +1739,24 @@ def test_remote_partial_decode_worker_reopen_and_bounded_prefix_cache() -> None:
         assert bounded._msg_prefixes_bytes <= 4096
         exp_pts = ref_idx.extract_points([0, 1, 2, 3], [0, 100, 500], dtype="float32")
         assert np.array_equal(got, exp_pts, equal_nan=True)
+
+        # 3. Concurrent multi-threaded cache stress on shared bounded RemoteGribIndex
+        exp_ranges = ref_idx.decode_ranges_batch([0, 1, 2, 3], [(15, 25), (300, 40)], dtype="float32")
+
+        def _worker(it: int) -> None:
+            if it % 2 == 0:
+                out = bounded.decode_ranges_batch([0, 1, 2, 3], [(15, 25), (300, 40)], dtype="float32")
+                assert np.array_equal(out, exp_ranges, equal_nan=True)
+            else:
+                out = bounded.extract_points([0, 1, 2, 3], [0, 100, 500], dtype="float32")
+                assert np.array_equal(out, exp_pts, equal_nan=True)
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futs = [pool.submit(_worker, it) for it in range(64)]
+            for fut in futs:
+                fut.result()
+        assert len(bounded._msg_prefixes) <= 2
+        assert 0 <= bounded._msg_prefixes_bytes <= 4096
     finally:
         bounded.close()
 
@@ -1761,11 +1780,15 @@ def test_remote_partial_decode_edge_cases_and_error_propagation() -> None:
         assert idx.extract_points([], [0, 1], dtype="float32").shape == (0, 2)
         assert idx.extract_points([0], [], dtype="float64").shape == (1, 0)
 
-        # Out-of-bounds message index & negative point index
+        # Out-of-bounds message index, negative point index, and non-integer point indices
         with pytest.raises(IndexError):
             idx.decode_ranges_batch([5], [(0, 2)])
         with pytest.raises(ValueError, match="non-negative"):
             idx.extract_points([0], [-1])
+        with pytest.raises(TypeError, match="integers"):
+            idx.extract_points([0], [True, False])
+        with pytest.raises(TypeError, match="integers"):
+            idx.extract_points([0], [0.5, 1.5])
     finally:
         idx.close()
 
