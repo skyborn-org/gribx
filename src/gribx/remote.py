@@ -220,6 +220,27 @@ def _resolve_sync_max_concurrency(
     return max_concurrency
 
 
+def _resolve_manifest_max_concurrency(
+    max_concurrency: int | None,
+    *,
+    has_custom_fetcher: bool,
+) -> int:
+    if max_concurrency is not None:
+        return _resolve_sync_max_concurrency(max_concurrency, has_custom_fetcher=has_custom_fetcher)
+    if has_custom_fetcher:
+        return 1
+    active: Mapping[str, Any] | None = None
+    try:
+        from .planner import current_resource_budget
+
+        active = current_resource_budget()
+    except (ImportError, AttributeError, RuntimeError):
+        active = None
+    if isinstance(active, Mapping) and active.get("num_workers") is not None:
+        return max(1, min(_DEFAULT_MAX_CONCURRENCY, int(active["num_workers"])))
+    return _DEFAULT_MAX_CONCURRENCY
+
+
 def _next_pow2(value: int) -> int:
     n = max(1, int(value))
     return 1 << (n - 1).bit_length()
@@ -5535,7 +5556,8 @@ class GribManifestStore(MutableMapping[str, bytes]):
         self._allow_env_proxy = bool(allow_env_proxy)
         self._prefer_local = bool(prefer_local)
         self._definitions_path = definitions_path
-        self._max_concurrency = _resolve_sync_max_concurrency(
+        self._explicit_max_concurrency = max_concurrency
+        self._max_concurrency = _resolve_manifest_max_concurrency(
             max_concurrency,
             has_custom_fetcher=fetcher is not None,
         )
@@ -5867,14 +5889,18 @@ def _wrap_zarr_v3_store(
     """Wrap ``GribManifestStore`` into a ``zarr.abc.store.Store`` when Zarr v3 is installed."""
     abc_store_mod = _import_optional_package("zarr.abc.store", feature="Zarr v3 Store", package_name="zarr")
     store_cls = getattr(abc_store_mod, "Store")
-    eff_max_concurrency = (
-        manifest_store._max_concurrency
-        if max_concurrency is None
-        else _resolve_sync_max_concurrency(
+    if max_concurrency is not None:
+        eff_max_concurrency = _resolve_manifest_max_concurrency(
             max_concurrency,
             has_custom_fetcher=manifest_store._fetcher is not None,
         )
-    )
+    elif getattr(manifest_store, "_explicit_max_concurrency", None) is not None:
+        eff_max_concurrency = manifest_store._max_concurrency
+    else:
+        eff_max_concurrency = _resolve_manifest_max_concurrency(
+            None,
+            has_custom_fetcher=manifest_store._fetcher is not None,
+        )
 
     class _ZarrV3ManifestAdapter(store_cls):  # type: ignore[misc, valid-type]
         supports_writes = False
@@ -5945,12 +5971,28 @@ def _wrap_zarr_v3_store(
             if meta_raw is not None:
                 raw = meta_raw
             else:
-                sem = self._get_semaphore()
-                async with sem:
-                    try:
-                        raw = await asyncio.to_thread(self._inner.__getitem__, key)
-                    except KeyError:
+                parsed = _parse_zarr_chunk_key(key, self._inner._all_known_grids)
+                if parsed is None:
+                    return None
+                var_name, coords = parsed
+                if var_name in self._inner._coord_grid_shapes:
+                    coord_raw = self._inner._meta_bytes.get(_chunk_v2_key(var_name, coords))
+                    if coord_raw is None:
                         return None
+                    raw = coord_raw
+                else:
+                    dot_key = _chunk_dot_key(coords)
+                    if self._inner.get_chunk_ref(var_name, dot_key) is None and (
+                        not self._inner._decode_chunks
+                        or dot_key not in self._inner.missing_chunks.get(var_name, ())
+                    ):
+                        return None
+                    sem = self._get_semaphore()
+                    async with sem:
+                        try:
+                            raw = await asyncio.to_thread(self._inner.__getitem__, key)
+                        except KeyError:
+                            return None
             raw = self._slice_byte_range(raw, byte_range)
             buf_cls = getattr(prototype, "buffer", prototype)
             if hasattr(buf_cls, "from_bytes"):

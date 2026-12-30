@@ -842,12 +842,18 @@ def _start_range_http_server(
                     self.send_header("Content-Range", f"bytes {start}-{end}/{len(payload)}")
                     self.send_header("Content-Length", str(len(chunk)))
                     self.end_headers()
-                    self.wfile.write(chunk)
+                    try:
+                        self.wfile.write(chunk)
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        return
                 else:
                     self.send_response(200)
                     self.send_header("Content-Length", str(len(payload)))
                     self.end_headers()
-                    self.wfile.write(payload)
+                    try:
+                        self.wfile.write(payload)
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        return
             finally:
                 with stats_lock:
                     stats["in_flight"] -= 1
@@ -858,6 +864,10 @@ def _start_range_http_server(
     class _ThreadedServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         daemon_threads = True
         allow_reuse_address = True
+        block_on_close = False
+
+        def handle_error(self, request: object, client_address: object) -> None:
+            return
 
     srv = _ThreadedServer(("127.0.0.1", 0), _Handler)
     port = srv.server_address[1]
@@ -905,11 +915,15 @@ def test_zarr_v3_manifest_adapter_equivalence_local_http_missing_and_byte_ranges
         coord_buf = await adapter.get("latitude/c/0", proto)
         v2_buf = await adapter.get(".zgroup", proto)
         v2_arr_buf = await adapter.get("t/.zarray", proto)
+        unk_chunk_buf = await adapter.get("t/c/9/9/0/0", proto)
+        unk_var_buf = await adapter.get("unknown_var/c/0", proto)
         assert root_buf is not None and root_buf.to_bytes() == local_store["zarr.json"]
         assert arr_buf is not None and arr_buf.to_bytes() == local_store["t/zarr.json"]
         assert coord_buf is not None and coord_buf.to_bytes() == local_store["latitude/c/0"]
         assert v2_buf is None
         assert v2_arr_buf is None
+        assert unk_chunk_buf is None
+        assert unk_var_buf is None
 
     asyncio.run(_check_meta_sync())
     monkeypatch.setattr(asyncio, "to_thread", orig_to_thread)
@@ -1141,3 +1155,16 @@ def test_zarr_v3_manifest_adapter_async_concurrency_nonblocking_and_multi_loop()
         safe_store.as_zarr_store(max_concurrency=0)
     with pytest.raises(TypeError, match="max_concurrency"):
         safe_store.as_zarr_store(max_concurrency=True)
+
+    # 6. Default manifest concurrency honors active resource_budget(num_workers=...).
+    unbounded_store = gribx.to_zarr_manifest_store(vjson)
+    assert unbounded_store.as_zarr_store()._max_concurrency == 8
+    with gribx.resource_budget(num_workers=2):
+        budgeted_adapter = unbounded_store.as_zarr_store()
+        assert budgeted_adapter._max_concurrency == 2
+        created_in_budget = gribx.to_zarr_manifest_store(vjson)
+        assert created_in_budget._max_concurrency == 2
+        assert created_in_budget.as_zarr_store()._max_concurrency == 2
+    explicit_store = gribx.to_zarr_manifest_store(vjson, max_concurrency=4)
+    with gribx.resource_budget(num_workers=2):
+        assert explicit_store.as_zarr_store()._max_concurrency == 4
