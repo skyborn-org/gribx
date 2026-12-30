@@ -952,6 +952,7 @@ class GribxBackendEntrypoint(BackendEntrypoint):
 
     description = "Open GRIB files (.grib, .grib2, .grb and .grb2) in Xarray using gribx"
     url = "https://github.com/skyborn-org/gribx"
+    supports_groups = True
     open_dataset_parameters = (
         "filename_or_obj",
         "mask_and_scale",

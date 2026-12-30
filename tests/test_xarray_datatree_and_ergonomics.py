@@ -101,6 +101,63 @@ def test_open_datatree_top_level_and_xarray_entrypoint(tmp_path: Path) -> None:
         gribx.open_datatree(path, group="nonexistent_group")
 
 
+def test_open_datatree_and_open_groups_autodetect_gribx_engine(tmp_path: Path) -> None:
+    import inspect
+
+    from gribx.xarray_plugin import GribxBackendEntrypoint
+
+    assert GribxBackendEntrypoint.supports_groups is True
+
+    engines = xr.backends.plugins.list_engines()
+    assert "gribx" in engines
+    assert engines["gribx"].supports_groups is True
+
+    if not hasattr(xr, "DataTree"):
+        pytest.skip("xarray.DataTree is not available in this environment")
+
+    sfc_vals = np.linspace(280.0, 291.0, 12, dtype=np.float64).reshape(3, 4)
+    pl_500 = np.linspace(250.0, 261.0, 12, dtype=np.float64).reshape(3, 4)
+    pl_850 = np.linspace(270.0, 281.0, 12, dtype=np.float64).reshape(3, 4)
+
+    payload = b"".join(
+        [
+            _encode_g2_grid(sfc_vals, shortName="sp", typeOfLevel="surface", level=0),
+            _encode_g2_grid(pl_500, shortName="t", typeOfLevel="isobaricInhPa", level=500),
+            _encode_g2_grid(pl_850, shortName="t", typeOfLevel="isobaricInhPa", level=850),
+        ]
+    )
+    path = tmp_path / "autodetect_groups.grib2"
+    path.write_bytes(payload)
+
+    guess_sig = inspect.signature(xr.backends.plugins.guess_engine)
+    if "must_support_groups" in guess_sig.parameters:
+        assert xr.backends.plugins.guess_engine(path, must_support_groups=True) == "gribx"
+
+    non_grib = tmp_path / "not_grib.txt"
+    non_grib.write_bytes(b"hello world")
+    assert engines["gribx"].guess_can_open(non_grib) is False
+
+    # Auto-detect engine in xr.open_datatree without explicit engine="gribx"
+    with xr.open_datatree(path) as dt:
+        assert set(dt.children) == {"surface", "isobaricInhPa"}
+        np.testing.assert_allclose(dt["surface"]["sp"].to_numpy(), sfc_vals.astype(np.float32), atol=1e-2)
+        assert tuple(dt["isobaricInhPa"]["t"].dims) == ("isobaricInhPa", "latitude", "longitude")
+        assert dt["isobaricInhPa"]["t"].shape == (2, 3, 4)
+
+    # Auto-detect engine in xr.open_groups without explicit engine="gribx"
+    if hasattr(xr, "open_groups"):
+        groups = xr.open_groups(path)
+        try:
+            assert {"/surface", "/isobaricInhPa"} <= set(groups)
+            np.testing.assert_allclose(
+                groups["/surface"]["sp"].to_numpy(), sfc_vals.astype(np.float32), atol=1e-2
+            )
+            assert groups["/isobaricInhPa"]["t"].shape == (2, 3, 4)
+        finally:
+            for ds in groups.values():
+                ds.close()
+
+
 def test_open_datatree_disambiguates_same_type_of_level_siblings(tmp_path: Path) -> None:
     if not hasattr(xr, "DataTree"):
         pytest.skip("xarray.DataTree is not available in this environment")
