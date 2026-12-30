@@ -1857,42 +1857,18 @@ def _meta_needs_float64(meta: Mapping[str, Any]) -> bool:
     return bpv > 24 or (meta.get("packingType") == "grid_ieee" and prec >= 2)
 
 
-def _freeze_grid_meta_value(val: Any) -> Any:
-    if isinstance(val, (list, tuple)):
-        return tuple(_freeze_grid_meta_value(v) for v in val)
-    if isinstance(val, Mapping):
-        return tuple(sorted((str(k), _freeze_grid_meta_value(v)) for k, v in val.items()))
-    if hasattr(val, "tolist") and not isinstance(val, (str, bytes, bytearray)):
-        return _freeze_grid_meta_value(val.tolist())
-    return val
-
-
 def _grid_geometry_fallback_key(meta: Mapping[str, Any]) -> tuple[Any, ...]:
     from . import hypercube
 
     grid_type = str(meta.get("gridType") or "")
-    base: tuple[Any, ...] = (
+    return (
         grid_type,
         int(meta.get("numberOfPoints", 0) or 0),
-        int(meta.get("Ni", meta.get("Nx", 0)) or 0),
-        int(meta.get("Nj", meta.get("Ny", 0)) or 0),
-        int(meta.get("jPointsAreConsecutive", 0) or 0),
-        int(meta.get("iScansNegatively", 0) or 0),
-        int(meta.get("jScansPositively", 0) or 0),
-        int(meta.get("alternativeRowScanning", 0) or 0),
-        meta.get("latitudeOfFirstGridPointInDegrees"),
-        meta.get("latitudeOfLastGridPointInDegrees"),
-        meta.get("longitudeOfFirstGridPointInDegrees"),
-        meta.get("longitudeOfLastGridPointInDegrees"),
-        meta.get("iDirectionIncrementInDegrees"),
-        meta.get("jDirectionIncrementInDegrees"),
-        _freeze_grid_meta_value(meta.get("pl")),
+        *(
+            (k, hypercube._normalize_grid_meta_value(meta.get(k)))
+            for k in hypercube._fallback_grid_geometry_keys(grid_type)
+        ),
     )
-    extra_keys = hypercube.GRID_TYPE_MAP.get(grid_type, ())
-    if not extra_keys:
-        return base
-    extra = tuple((k, _freeze_grid_meta_value(meta.get(k))) for k in extra_keys)
-    return (*base, extra)
 
 
 def _fingerprint_grid_coords(gcoords: Mapping[str, Any]) -> str:
@@ -8463,18 +8439,12 @@ def _validated_msg_len(info: Mapping[str, Any], offset: int) -> int:
 
 
 def _meta_matches_filter_keys(meta: Mapping[str, Any], filter_by_keys: Mapping[str, Any]) -> bool:
-    from .filter import _compile_mars_matcher
+    from .hypercube import _compile_filter_matcher, _matches_meta_filter_key
 
     for key, raw_target in filter_by_keys.items():
-        if key not in meta:
-            continue
-        val = meta[key]
-        if callable(raw_target):
-            if not bool(raw_target(val)):
-                return False
-            continue
-        matcher = _compile_mars_matcher(str(key), raw_target)
-        if not matcher(val):
+        key_str = str(key)
+        matcher = _compile_filter_matcher(key_str, raw_target)
+        if not _matches_meta_filter_key(meta, key_str, matcher):
             return False
     return True
 
@@ -8795,7 +8765,9 @@ def open_remote_grib_index(
                     # wgrib2 .idx uses NCEP abbreviations (e.g. TMP) rather than WMO shortName/typeOfLevel;
                     # prefilter on unambiguous keys and verify full filter_by_keys via header inspection.
                     non_ambiguous_fbk = {
-                        k: v for k, v in filter_by_keys.items() if str(k) not in _WGRIB2_AMBIGUOUS_FILTER_KEYS
+                        k: v
+                        for k, v in filter_by_keys.items()
+                        if str(k) in _SIDECAR_FILTER_KEYS and str(k) not in _WGRIB2_AMBIGUOUS_FILTER_KEYS
                     }
                     if non_ambiguous_fbk:
                         sub_matcher = _compile_entry_matcher(non_ambiguous_fbk)
