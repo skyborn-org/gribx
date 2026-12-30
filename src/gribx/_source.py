@@ -22,6 +22,23 @@ REMOTE_SOURCE_KINDS: frozenset[str] = frozenset(
     }
 )
 
+_UNUSABLE_GRID_MD5S: frozenset[str] = frozenset({"", "undef", "unknown", "0" * 32})
+
+
+def normalize_usable_grid_md5(val: Any) -> str | None:
+    """Return a normalized usable ``md5GridSection`` hex string, or ``None`` if missing/placeholder."""
+    if not isinstance(val, str):
+        return None
+    norm = val.strip().lower()
+    if norm in _UNUSABLE_GRID_MD5S or not any(ch != "0" for ch in norm):
+        return None
+    return norm
+
+
+def is_usable_grid_md5(val: Any) -> bool:
+    """Return True if ``val`` is a usable non-placeholder ``md5GridSection`` hex string."""
+    return normalize_usable_grid_md5(val) is not None
+
 
 def is_remote_url(source: Any) -> bool:
     """Return True if ``source`` is a remote URL string (e.g. ``http://``, ``s3://``, ``gs://``)."""

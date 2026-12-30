@@ -42,6 +42,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 from . import _gribx_rs
 from ._defs import defs_list_or_none
+from ._source import normalize_usable_grid_md5
 
 if TYPE_CHECKING:
     import numpy as np
@@ -1856,10 +1857,69 @@ def _meta_needs_float64(meta: Mapping[str, Any]) -> bool:
     return bpv > 24 or (meta.get("packingType") == "grid_ieee" and prec >= 2)
 
 
+def _freeze_grid_meta_value(val: Any) -> Any:
+    if isinstance(val, (list, tuple)):
+        return tuple(_freeze_grid_meta_value(v) for v in val)
+    if isinstance(val, Mapping):
+        return tuple(sorted((str(k), _freeze_grid_meta_value(v)) for k, v in val.items()))
+    if hasattr(val, "tolist") and not isinstance(val, (str, bytes, bytearray)):
+        return _freeze_grid_meta_value(val.tolist())
+    return val
+
+
+def _grid_geometry_fallback_key(meta: Mapping[str, Any]) -> tuple[Any, ...]:
+    from . import hypercube
+
+    grid_type = str(meta.get("gridType") or "")
+    base: tuple[Any, ...] = (
+        grid_type,
+        int(meta.get("numberOfPoints", 0) or 0),
+        int(meta.get("Ni", meta.get("Nx", 0)) or 0),
+        int(meta.get("Nj", meta.get("Ny", 0)) or 0),
+        int(meta.get("jPointsAreConsecutive", 0) or 0),
+        int(meta.get("iScansNegatively", 0) or 0),
+        int(meta.get("jScansPositively", 0) or 0),
+        int(meta.get("alternativeRowScanning", 0) or 0),
+        meta.get("latitudeOfFirstGridPointInDegrees"),
+        meta.get("latitudeOfLastGridPointInDegrees"),
+        meta.get("longitudeOfFirstGridPointInDegrees"),
+        meta.get("longitudeOfLastGridPointInDegrees"),
+        meta.get("iDirectionIncrementInDegrees"),
+        meta.get("jDirectionIncrementInDegrees"),
+        _freeze_grid_meta_value(meta.get("pl")),
+    )
+    extra_keys = hypercube.GRID_TYPE_MAP.get(grid_type, ())
+    if not extra_keys:
+        return base
+    extra = tuple((k, _freeze_grid_meta_value(meta.get(k))) for k in extra_keys)
+    return (*base, extra)
+
+
+def _fingerprint_grid_coords(gcoords: Mapping[str, Any]) -> str:
+    h = hashlib.md5()
+    h.update(str(gcoords.get("kind") or "").encode("utf-8"))
+    for key in ("latitudes", "longitudes", "x", "y"):
+        arr = gcoords.get(key)
+        if arr is None:
+            continue
+        h.update(b"\0")
+        h.update(key.encode("utf-8"))
+        if hasattr(arr, "shape") and hasattr(arr, "tobytes"):
+            h.update(repr(arr.shape).encode("utf-8"))
+            h.update(repr(getattr(arr, "dtype", "")).encode("utf-8"))
+            try:
+                h.update(memoryview(arr))
+            except (TypeError, ValueError):
+                h.update(arr.tobytes())
+        else:
+            h.update(repr(arr).encode("utf-8"))
+    return h.hexdigest()
+
+
 def _prefix_grid_signature(meta: Mapping[str, Any]) -> tuple[Any, ...]:
-    md5 = str(meta.get("md5GridSection") or "")
-    if md5 in ("unknown", "undef"):
-        md5 = ""
+    md5 = normalize_usable_grid_md5(meta.get("md5GridSection"))
+    if md5 is None:
+        return ("", *_grid_geometry_fallback_key(meta))
     return (
         md5,
         str(meta.get("gridType") or ""),
@@ -5982,10 +6042,15 @@ def _build_manifest_from_local_files(
                 if not matcher(match_probe):
                     continue
 
-            md5 = str(meta.get("md5GridSection") or "")
-            if md5 not in grid_cache:
-                grid_cache[md5] = (idx.grid_spec(msg_i), idx.grid_coordinates(msg_i))
-            gspec, gcoords = grid_cache[md5]
+            md5 = normalize_usable_grid_md5(meta.get("md5GridSection"))
+            if md5 is not None:
+                cached_grid = grid_cache.get(md5)
+                if cached_grid is None:
+                    cached_grid = (idx.grid_spec(msg_i), idx.grid_coordinates(msg_i))
+                    grid_cache[md5] = cached_grid
+                gspec, gcoords = cached_grid
+            else:
+                gspec, gcoords = idx.grid_spec(msg_i), idx.grid_coordinates(msg_i)
 
             ji_obj: Any = None
             if include_jump_info:
@@ -6041,7 +6106,7 @@ def _assemble_manifest_from_records(
 
     # Group by variable and validate one shared grid across all variables.
     by_var: dict[str, list[dict[str, Any]]] = {}
-    shared_grid_sig: tuple[str, tuple[int, ...], tuple[str, ...]] | None = None
+    shared_grid_sig: tuple[Any, tuple[int, ...], tuple[str, ...]] | None = None
     for rec in records:
         meta = rec["meta"]
         vname = _var_name_from_meta(meta)
@@ -6069,7 +6134,14 @@ def _assemble_manifest_from_records(
 
         if any(int(d) <= 0 for d in geo_shape):
             raise ValueError(f"invalid non-positive spatial shape {geo_shape!r} for variable {vname!r}")
-        sig = (str(meta.get("md5GridSection") or ""), geo_shape, geo_dims)
+        md5_sig = normalize_usable_grid_md5(meta.get("md5GridSection"))
+        if md5_sig is not None:
+            grid_id: Any = md5_sig
+        elif rec.get("grid_coords"):
+            grid_id = ("coords", _fingerprint_grid_coords(rec["grid_coords"]))
+        else:
+            grid_id = ("meta", _grid_geometry_fallback_key(meta))
+        sig = (grid_id, geo_shape, geo_dims)
         if shared_grid_sig is not None and shared_grid_sig != sig:
             raise ValueError(
                 f"mixed grid geometries in source ({shared_grid_sig!r} vs {sig!r} for variable {vname!r}); "
@@ -8495,7 +8567,7 @@ class RemoteGribIndex:
 
     def grid_coordinates(self, idx: int) -> dict[str, Any]:
         meta = self.meta_one(idx)
-        grid_key = str(meta.get("md5GridSection") or f"msg_{idx}")
+        grid_key = normalize_usable_grid_md5(meta.get("md5GridSection")) or f"msg_{idx}"
         cached = self._grid_coords_cache.get(grid_key)
         if cached is not None:
             return cached
@@ -8788,7 +8860,7 @@ def open_remote_grib_index(
                         continue
                     entries_spans.append((off, ln, sub))
                     metas.append(meta)
-                    gkey = str(meta.get("md5GridSection") or f"msg_{len(metas) - 1}")
+                    gkey = normalize_usable_grid_md5(meta.get("md5GridSection")) or f"msg_{len(metas) - 1}"
                     grid_prefixes.setdefault(gkey, (hdr, sub))
         else:
             total_bytes = range_source.total_len()
@@ -8825,7 +8897,7 @@ def open_remote_grib_index(
                 meta = dict(info["meta"])
                 entries_spans.append((offset, msg_len, 0))
                 metas.append(meta)
-                gkey = str(meta.get("md5GridSection") or f"msg_{len(metas) - 1}")
+                gkey = normalize_usable_grid_md5(meta.get("md5GridSection")) or f"msg_{len(metas) - 1}"
                 grid_prefixes.setdefault(gkey, (hdr, 0))
 
                 if int(info.get("edition", 0)) == 2:
@@ -8852,7 +8924,10 @@ def open_remote_grib_index(
                         sub_meta = dict(sub_info["meta"])
                         entries_spans.append((offset, msg_len, sub_idx))
                         metas.append(sub_meta)
-                        sub_gkey = str(sub_meta.get("md5GridSection") or f"msg_{len(metas) - 1}")
+                        sub_gkey = (
+                            normalize_usable_grid_md5(sub_meta.get("md5GridSection"))
+                            or f"msg_{len(metas) - 1}"
+                        )
                         grid_prefixes.setdefault(sub_gkey, (hdr, sub_idx))
                         cur_sec_off = int(sub_info.get("data_sec_offset", 0))
                         sub_idx += 1

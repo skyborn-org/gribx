@@ -34,6 +34,8 @@ from ._source import (
     is_remote_source as is_remote_source,
     is_remote_url as is_remote_url,
     is_seekable_stream as is_seekable_stream,
+    is_usable_grid_md5 as is_usable_grid_md5,
+    normalize_usable_grid_md5 as normalize_usable_grid_md5,
     source_display_label as source_display_label,
 )
 from .filter import _MARS_DATE_KEYS, _MARS_NUMERIC_KEYS, _compile_mars_matcher
@@ -2820,20 +2822,15 @@ def build_variable_components(
     header_shape = tuple(int(coord_vars[d].data.size) for d in header_dimensions)
 
     gds_md5sum = index.get("md5GridSection")
+    gds_md5 = normalize_usable_grid_md5(gds_md5sum[0]) if gds_md5sum and len(gds_md5sum) == 1 else None
     first_grid_type = first.get("gridType", grid_type)
     is_unstructured = grid_type in ("unstructured_grid", "triangular_grid") or first_grid_type in (
         "unstructured_grid",
         "triangular_grid",
     )
-    if (
-        cache_geo_coords
-        and not is_unstructured
-        and gds_md5sum
-        and len(gds_md5sum) == 1
-        and gds_md5sum[0] not in ("undef", "00000000000000000000000000000000")
-    ):
+    if cache_geo_coords and not is_unstructured and gds_md5 is not None:
         cache_key = (
-            str(gds_md5sum[0]),
+            gds_md5,
             tuple(encode_cf),
             int(first.get("jPointsAreConsecutive", 0)),
         )
