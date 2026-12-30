@@ -250,12 +250,25 @@ jobs:
         run: |
           set -euo pipefail
           python -B -m pip install --upgrade pip "maturin>=1.0,<2.0" numpy xarray pytest
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            CARGO_PROFILE_RELEASE_STRIP=none PYO3_PYTHON="$(command -v python)" cargo build --release -p gribx-py --lib
+            cp -f target/release/lib_gribx_rs.so "$RUNNER_TEMP/lib_gribx_rs.unstripped.so"
+          fi
           maturin build --release --strip --out "$RUNNER_TEMP/wheels" -i "$(command -v python)"
           WHL=$(find "$RUNNER_TEMP/wheels" -name 'gribx-*.whl' | head -n 1)
           test -n "$WHL"
           SIZE=$(python -B -c 'import os, sys; print(os.path.getsize(sys.argv[1]))' "$WHL")
           echo "Wheel: $WHL ($SIZE bytes)"
-          test "$SIZE" -le 3670016
+          test "$SIZE" -le 3584000
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            python -B tools/check_ci_guardrails.py \
+              --elf-profile "$RUNNER_TEMP/lib_gribx_rs.unstripped.so" \
+              --wheel "$WHL" \
+              --elf-summary "$GITHUB_STEP_SUMMARY"
+            rm -f "$RUNNER_TEMP/lib_gribx_rs.unstripped.so"
+          else
+            python -B tools/check_ci_guardrails.py --wheel "$WHL"
+          fi
           python -B -m pip install --no-deps --force-reinstall --no-cache-dir "$WHL"
           python -B -c 'import sys, zipfile; names = set(zipfile.ZipFile(sys.argv[1]).namelist()); assert "gribx/py.typed" in names and "gribx/_gribx_rs.pyi" in names, sorted(n for n in names if n.endswith(("py.typed", ".pyi")))' "$WHL"
           if [ "${{ runner.os }}" = "Linux" ]; then
@@ -351,7 +364,8 @@ jobs:
           test -n "$WHL"
           SIZE=$(python -B -c 'import os, sys; print(os.path.getsize(sys.argv[1]))' "$WHL")
           echo "Wheel: $WHL ($SIZE bytes)"
-          test "$SIZE" -le 3670016
+          test "$SIZE" -le 3584000
+          python -B tools/check_ci_guardrails.py --wheel "$WHL"
           python -B -m pip install --no-deps --force-reinstall --no-cache-dir "$WHL"
           python -B -c 'import sys, zipfile; names = set(zipfile.ZipFile(sys.argv[1]).namelist()); assert "gribx/py.typed" in names and "gribx/_gribx_rs.pyi" in names, sorted(n for n in names if n.endswith(("py.typed", ".pyi")))' "$WHL"
           SO=$(python -B -c 'import gribx._gribx_rs as m; print(m.__file__)')

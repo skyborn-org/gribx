@@ -27,7 +27,6 @@ use std::time::Instant;
 #[cfg(unix)]
 use memmap2::Advice;
 use memmap2::Mmap;
-use rayon::prelude::*;
 
 use crate::bitstream::{u16_be, u24_be, u32_be, u64_be, OutputSlice};
 use crate::decode::{decode_submessage, DecodeOptions};
@@ -1541,30 +1540,41 @@ fn validate_source(
                 progress.advance(1, item_bytes(pair.0))?;
             }
         } else {
+            let decode_slice = |items_slice: &[StrictDecodeItem],
+                                grids_slice: &[usize],
+                                sync_prog: Option<&SyncStderrProgress>|
+             -> Vec<Option<ValidationIssue>> {
+                crate::parallel::par_collect_with_init(
+                    items_slice.len(),
+                    1,
+                    Vec::<f32>::new,
+                    |decode_buf, idx| {
+                        let (Some(item), Some(grid)) = (items_slice.get(idx), grids_slice.get(idx))
+                        else {
+                            return None;
+                        };
+                        let res = decode_one_item(decode_buf, (item, grid));
+                        if let Some(prog) = sync_prog {
+                            prog.advance(1, item_bytes(item));
+                        }
+                        res
+                    },
+                )
+            };
             match progress {
                 ValidateProgress::None => {
-                    let decode_issues: Vec<Option<ValidationIssue>> = strict_items
-                        .par_iter()
-                        .zip(item_grid_idx.par_iter())
-                        .map_init(Vec::<f32>::new, |decode_buf, pair| {
-                            decode_one_item(decode_buf, pair)
-                        })
-                        .collect();
-                    for iss in decode_issues.into_iter().flatten() {
+                    for iss in decode_slice(&strict_items, &item_grid_idx, None)
+                        .into_iter()
+                        .flatten()
+                    {
                         issues.push(iss);
                     }
                 }
                 ValidateProgress::Stderr(sync_prog) => {
-                    let decode_issues: Vec<Option<ValidationIssue>> = strict_items
-                        .par_iter()
-                        .zip(item_grid_idx.par_iter())
-                        .map_init(Vec::<f32>::new, |decode_buf, pair| {
-                            let res = decode_one_item(decode_buf, pair);
-                            sync_prog.advance(1, item_bytes(pair.0));
-                            res
-                        })
-                        .collect();
-                    for iss in decode_issues.into_iter().flatten() {
+                    for iss in decode_slice(&strict_items, &item_grid_idx, Some(sync_prog))
+                        .into_iter()
+                        .flatten()
+                    {
                         issues.push(iss);
                     }
                 }
@@ -1578,13 +1588,7 @@ fn validate_source(
                         else {
                             break;
                         };
-                        let decode_issues: Vec<Option<ValidationIssue>> = items_chunk
-                            .par_iter()
-                            .zip(grids_chunk.par_iter())
-                            .map_init(Vec::<f32>::new, |decode_buf, pair| {
-                                decode_one_item(decode_buf, pair)
-                            })
-                            .collect();
+                        let decode_issues = decode_slice(items_chunk, grids_chunk, None);
                         for (iss_opt, item) in decode_issues.into_iter().zip(items_chunk.iter()) {
                             if let Some(iss) = iss_opt {
                                 issues.push(iss);
@@ -1857,25 +1861,33 @@ fn validate_grib_files_inner(
         )?]);
     }
     if let Some(w) = workers {
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(w.max(1).min(paths.len()))
-            .build()
-            .map_err(|e| FilterError::InvalidConfig {
-                msg: format!("failed to build validation thread pool: {e}"),
-            })?;
-        return pool.install(|| {
-            paths
-                .par_iter()
-                .map(|p| validate_grib_file_with_progress(p, strict, make_prog()))
-                .collect()
-        });
+        return crate::parallel::run_in_thread_pool(
+            w.max(1).min(paths.len()),
+            |msg| FilterError::InvalidConfig {
+                msg: format!("failed to build validation thread pool: {msg}"),
+            },
+            || {
+                crate::parallel::par_try_collect(paths.len(), 1, |idx| {
+                    let Some(p) = paths.get(idx) else {
+                        return Err(FilterError::InvalidConfig {
+                            msg: "validation path index out of bounds".to_string(),
+                        });
+                    };
+                    validate_grib_file_with_progress(p, strict, make_prog())
+                })
+            },
+        );
     }
     let cap = crate::planner::scoped_thread_cap().map(|c| c.min(paths.len()));
-    crate::planner::run_with_thread_cap(cap, || {
-        paths
-            .par_iter()
-            .map(|p| validate_grib_file_with_progress(p, strict, make_prog()))
-            .collect()
+    crate::parallel::run_with_thread_cap(cap, || {
+        crate::parallel::par_try_collect(paths.len(), 1, |idx| {
+            let Some(p) = paths.get(idx) else {
+                return Err(FilterError::InvalidConfig {
+                    msg: "validation path index out of bounds".to_string(),
+                });
+            };
+            validate_grib_file_with_progress(p, strict, make_prog())
+        })
     })
 }
 

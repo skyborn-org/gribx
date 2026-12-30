@@ -552,14 +552,16 @@ fn unpack_simple_typed<T: FloatSlot, const UNIT_D: bool>(
     }
 }
 
-trait ScaledInt: Copy + PartialEq {
-    const MISSING_SENTINEL: Self;
-
+trait ScaledIntSample: Copy {
+    fn is_sentinel(self) -> bool;
     fn to_f64(self) -> f64;
 }
 
-impl ScaledInt for i64 {
-    const MISSING_SENTINEL: Self = i64::MAX;
+impl ScaledIntSample for i64 {
+    #[inline(always)]
+    fn is_sentinel(self) -> bool {
+        self == i64::MAX
+    }
 
     #[inline(always)]
     fn to_f64(self) -> f64 {
@@ -567,8 +569,11 @@ impl ScaledInt for i64 {
     }
 }
 
-impl ScaledInt for i128 {
-    const MISSING_SENTINEL: Self = i128::MIN;
+impl ScaledIntSample for i128 {
+    #[inline(always)]
+    fn is_sentinel(self) -> bool {
+        self == i128::MIN
+    }
 
     #[inline(always)]
     fn to_f64(self) -> f64 {
@@ -578,9 +583,50 @@ impl ScaledInt for i128 {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "monomorphized hot-path scaling helper takes unpacked samples, GRIB scaling factors, sentinel flag, optional bitmap, and typed destination slice"
+    reason = "hot bitmap-scaling inner loop with compile-time hoisted sentinel and decimal-scale flags"
 )]
-fn apply_scaled_typed<I: ScaledInt, T: FloatSlot, const UNIT_D: bool>(
+fn apply_scaled_bitmap_inner<
+    I: ScaledIntSample,
+    T: FloatSlot,
+    const CHECK_SENTINEL: bool,
+    const UNIT_D: bool,
+>(
+    ints: &[I],
+    bmp: BitmapRef<'_>,
+    bin_scale: f64,
+    ref_val: f64,
+    dec_scale: f64,
+    n_points: usize,
+    missing: T,
+    dst: &mut [T],
+) -> Result<(), DecodeError> {
+    let mut ci = 0usize;
+    for (i, slot) in dst[..n_points].iter_mut().enumerate() {
+        if bmp.is_valid(i) {
+            if ci >= ints.len() {
+                return Err(DecodeError::InvalidData {
+                    msg: "coded values exhausted before bitmap finished".to_string(),
+                });
+            }
+            let xv = ints[ci];
+            ci += 1;
+            *slot = if CHECK_SENTINEL && xv.is_sentinel() {
+                missing
+            } else {
+                scale_sample::<T, UNIT_D>(xv.to_f64(), ref_val, bin_scale, dec_scale)
+            };
+        } else {
+            *slot = missing;
+        }
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "applies GRIB scaling, missing-sentinel handling, and optional bitmap to unpacked integer samples in place"
+)]
+fn apply_scaled_typed<I: ScaledIntSample, T: FloatSlot>(
     ints: &[I],
     bin_scale: f64,
     ref_val: f64,
@@ -591,6 +637,7 @@ fn apply_scaled_typed<I: ScaledInt, T: FloatSlot, const UNIT_D: bool>(
     missing_value: f64,
     dst: &mut [T],
 ) -> Result<(), DecodeError> {
+    let unit_d = dec_scale == 1.0;
     let missing = T::from_f64(missing_value);
     match bitmap {
         None => {
@@ -605,15 +652,21 @@ fn apply_scaled_typed<I: ScaledInt, T: FloatSlot, const UNIT_D: bool>(
             }
             if check_sentinel {
                 for (slot, &xv) in dst[..n_points].iter_mut().zip(&ints[..n_points]) {
-                    *slot = if xv == I::MISSING_SENTINEL {
+                    *slot = if xv.is_sentinel() {
                         missing
+                    } else if unit_d {
+                        scale_sample::<T, true>(xv.to_f64(), ref_val, bin_scale, dec_scale)
                     } else {
-                        scale_sample::<T, UNIT_D>(xv.to_f64(), ref_val, bin_scale, dec_scale)
+                        scale_sample::<T, false>(xv.to_f64(), ref_val, bin_scale, dec_scale)
                     };
+                }
+            } else if unit_d {
+                for (slot, &xv) in dst[..n_points].iter_mut().zip(&ints[..n_points]) {
+                    *slot = scale_sample::<T, true>(xv.to_f64(), ref_val, bin_scale, dec_scale);
                 }
             } else {
                 for (slot, &xv) in dst[..n_points].iter_mut().zip(&ints[..n_points]) {
-                    *slot = scale_sample::<T, UNIT_D>(xv.to_f64(), ref_val, bin_scale, dec_scale);
+                    *slot = scale_sample::<T, false>(xv.to_f64(), ref_val, bin_scale, dec_scale);
                 }
             }
         }
@@ -625,24 +678,19 @@ fn apply_scaled_typed<I: ScaledInt, T: FloatSlot, const UNIT_D: bool>(
                     msg: "bitmap shorter than numberOfPoints",
                 });
             }
-            let mut ci = 0usize;
-            for (i, slot) in dst[..n_points].iter_mut().enumerate() {
-                if bmp.is_valid(i) {
-                    if ci >= ints.len() {
-                        return Err(DecodeError::InvalidData {
-                            msg: "coded values exhausted before bitmap finished".to_string(),
-                        });
-                    }
-                    let xv = ints[ci];
-                    ci += 1;
-                    *slot = if check_sentinel && xv == I::MISSING_SENTINEL {
-                        missing
-                    } else {
-                        scale_sample::<T, UNIT_D>(xv.to_f64(), ref_val, bin_scale, dec_scale)
-                    };
-                } else {
-                    *slot = missing;
-                }
+            match (check_sentinel, unit_d) {
+                (true, true) => apply_scaled_bitmap_inner::<I, T, true, true>(
+                    ints, bmp, bin_scale, ref_val, dec_scale, n_points, missing, dst,
+                )?,
+                (true, false) => apply_scaled_bitmap_inner::<I, T, true, false>(
+                    ints, bmp, bin_scale, ref_val, dec_scale, n_points, missing, dst,
+                )?,
+                (false, true) => apply_scaled_bitmap_inner::<I, T, false, true>(
+                    ints, bmp, bin_scale, ref_val, dec_scale, n_points, missing, dst,
+                )?,
+                (false, false) => apply_scaled_bitmap_inner::<I, T, false, false>(
+                    ints, bmp, bin_scale, ref_val, dec_scale, n_points, missing, dst,
+                )?,
             }
         }
     }
@@ -651,9 +699,9 @@ fn apply_scaled_typed<I: ScaledInt, T: FloatSlot, const UNIT_D: bool>(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "dispatches GRIB scaling, missing-sentinel handling, and optional bitmap over unpacked integer samples and output slice types"
+    reason = "dispatches GRIB scaling, missing-sentinel handling, and optional bitmap across OutputSlice variants"
 )]
-fn apply_scaled_with_bitmap<I: ScaledInt>(
+fn apply_scaled_ints_with_bitmap<I: ScaledIntSample>(
     ints: &[I],
     bin_scale: f64,
     ref_val: f64,
@@ -670,9 +718,8 @@ fn apply_scaled_with_bitmap<I: ScaledInt>(
             actual: out.len(),
         });
     }
-    let unit_d = dec_scale == 1.0;
-    match (out, unit_d) {
-        (OutputSlice::F32(dst), true) => apply_scaled_typed::<I, f32, true>(
+    match out {
+        OutputSlice::F32(dst) => apply_scaled_typed(
             ints,
             bin_scale,
             ref_val,
@@ -683,29 +730,7 @@ fn apply_scaled_with_bitmap<I: ScaledInt>(
             missing_value,
             dst,
         ),
-        (OutputSlice::F32(dst), false) => apply_scaled_typed::<I, f32, false>(
-            ints,
-            bin_scale,
-            ref_val,
-            dec_scale,
-            check_sentinel,
-            bitmap,
-            n_points,
-            missing_value,
-            dst,
-        ),
-        (OutputSlice::F64(dst), true) => apply_scaled_typed::<I, f64, true>(
-            ints,
-            bin_scale,
-            ref_val,
-            dec_scale,
-            check_sentinel,
-            bitmap,
-            n_points,
-            missing_value,
-            dst,
-        ),
-        (OutputSlice::F64(dst), false) => apply_scaled_typed::<I, f64, false>(
+        OutputSlice::F64(dst) => apply_scaled_typed(
             ints,
             bin_scale,
             ref_val,
@@ -735,7 +760,7 @@ pub fn apply_scaled_i64_with_bitmap(
     missing_value: f64,
     out: &mut OutputSlice<'_>,
 ) -> Result<(), DecodeError> {
-    apply_scaled_with_bitmap(
+    apply_scaled_ints_with_bitmap(
         ints,
         bin_scale,
         ref_val,
@@ -764,7 +789,7 @@ pub fn apply_scaled_i128_with_bitmap(
     missing_value: f64,
     out: &mut OutputSlice<'_>,
 ) -> Result<(), DecodeError> {
-    apply_scaled_with_bitmap(
+    apply_scaled_ints_with_bitmap(
         ints,
         bin_scale,
         ref_val,

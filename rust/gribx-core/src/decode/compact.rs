@@ -543,25 +543,37 @@ fn compact_complex_ints<T: ComplexIntSample>(
 
     let mut values = CompactValues::with_capacity(dtype, ints.len().min(n_points));
     let mut validity = vec![0u8; n_points.div_ceil(8)];
-    let mut ci = 0usize;
 
-    for i in 0..n_points {
-        let bmp_ok = bitmap.is_none_or(|b| b.is_valid(i));
-        if !bmp_ok {
-            continue;
+    match bitmap {
+        None => {
+            for (i, &xv) in ints[..n_points].iter().enumerate() {
+                if check_sentinel && xv.is_sentinel() {
+                    continue;
+                }
+                set_bit_lsb(&mut validity, i);
+                values.push_f64(scale_f64(xv.to_f64(), ref_val, bin_scale, dec_scale));
+            }
         }
-        if ci >= ints.len() {
-            return Err(DecodeError::InvalidData {
-                msg: "coded values exhausted before bitmap finished".to_string(),
-            });
+        Some(bmp) => {
+            let mut ci = 0usize;
+            for i in 0..n_points {
+                if !bmp.is_valid(i) {
+                    continue;
+                }
+                if ci >= ints.len() {
+                    return Err(DecodeError::InvalidData {
+                        msg: "coded values exhausted before bitmap finished".to_string(),
+                    });
+                }
+                let xv = ints[ci];
+                ci += 1;
+                if check_sentinel && xv.is_sentinel() {
+                    continue;
+                }
+                set_bit_lsb(&mut validity, i);
+                values.push_f64(scale_f64(xv.to_f64(), ref_val, bin_scale, dec_scale));
+            }
         }
-        let xv = ints[ci];
-        ci += 1;
-        if check_sentinel && xv.is_sentinel() {
-            continue;
-        }
-        set_bit_lsb(&mut validity, i);
-        values.push_f64(scale_f64(xv.to_f64(), ref_val, bin_scale, dec_scale));
     }
 
     let n_valid = values.len();
