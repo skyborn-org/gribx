@@ -8464,6 +8464,7 @@ def _validated_msg_len(info: Mapping[str, Any], offset: int) -> int:
 
 def _meta_matches_filter_keys(meta: Mapping[str, Any], filter_by_keys: Mapping[str, Any]) -> bool:
     from .filter import _compile_mars_matcher
+    from .hypercube import _SEQUENCE_FILTER_KEYS, _compile_sequence_matcher
 
     for key, raw_target in filter_by_keys.items():
         if key not in meta:
@@ -8473,7 +8474,12 @@ def _meta_matches_filter_keys(meta: Mapping[str, Any], filter_by_keys: Mapping[s
             if not bool(raw_target(val)):
                 return False
             continue
-        matcher = _compile_mars_matcher(str(key), raw_target)
+        key_str = str(key)
+        matcher = (
+            _compile_sequence_matcher(raw_target)
+            if key_str.partition(":")[0] in _SEQUENCE_FILTER_KEYS
+            else _compile_mars_matcher(key_str, raw_target)
+        )
         if not matcher(val):
             return False
     return True
@@ -8795,7 +8801,9 @@ def open_remote_grib_index(
                     # wgrib2 .idx uses NCEP abbreviations (e.g. TMP) rather than WMO shortName/typeOfLevel;
                     # prefilter on unambiguous keys and verify full filter_by_keys via header inspection.
                     non_ambiguous_fbk = {
-                        k: v for k, v in filter_by_keys.items() if str(k) not in _WGRIB2_AMBIGUOUS_FILTER_KEYS
+                        k: v
+                        for k, v in filter_by_keys.items()
+                        if str(k) in _SIDECAR_FILTER_KEYS and str(k) not in _WGRIB2_AMBIGUOUS_FILTER_KEYS
                     }
                     if non_ambiguous_fbk:
                         sub_matcher = _compile_entry_matcher(non_ambiguous_fbk)
