@@ -173,7 +173,6 @@ fn find_next_grib_magic_source(
     Ok(None)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn push_issue(
     issues: &mut Vec<ValidationIssue>,
     message_index: Option<usize>,
@@ -1155,7 +1154,6 @@ impl ValidateProgress<'_, '_> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn validate_source(
     src: &dyn ByteSource,
     label: &str,

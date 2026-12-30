@@ -205,7 +205,6 @@ struct ParamIndexG2 {
 struct CodeEntryResolved {
     abbrev: u32,
     title: u32,
-    units: u32, // u32::MAX if None
 }
 
 #[derive(Debug, Default)]
@@ -1136,41 +1135,6 @@ impl Registry {
     pub fn mars_stream_code(&self, abbrev: &str) -> Option<i64> {
         self.lookup_grib2_table_code_by_abbrev(CodeTableKind::MarsStream, abbrev)
     }
-
-    pub fn grib1_param_fallback(
-        &self,
-        centre_for_table2: i64,
-        table2_version: i64,
-        param: i64,
-    ) -> Option<(&str, &str, Option<&str>)> {
-        self.lookup_table(
-            EDITION_GRIB1,
-            CodeTableKind::Grib1ParamTable,
-            centre_for_table2,
-            table2_version,
-            param,
-        )
-        .or_else(|| {
-            self.lookup_table(
-                EDITION_GRIB1,
-                CodeTableKind::Grib1ParamTable,
-                -1,
-                table2_version,
-                param,
-            )
-        })
-        .map(|e| {
-            (
-                self.base.strings.get_str(e.abbrev).unwrap_or("unknown"),
-                self.base.strings.get_str(e.title).unwrap_or("unknown"),
-                if e.units == u32::MAX {
-                    None
-                } else {
-                    self.base.strings.get_str(e.units)
-                },
-            )
-        })
-    }
 }
 
 impl BaseRegistry {
@@ -1415,7 +1379,6 @@ impl BaseRegistry {
                     CodeEntryResolved {
                         abbrev: e.abbrev,
                         title: e.title,
-                        units: e.units,
                     },
                 );
             }

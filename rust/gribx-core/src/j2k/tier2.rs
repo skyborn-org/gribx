@@ -380,7 +380,10 @@ pub struct EncPacketCodeblock<'a> {
 }
 
 /// Compute `(cb_x0, cb_y0, cb_nx, cb_ny)` within a subband for one precinct `[pr_x0, pr_x1) x [pr_y0, pr_y1)`.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "computes code-block grid bounds for a precinct from resolution level, subband geometry, precinct rect, and code-block size"
+)]
 fn precinct_subband_cb_rect(
     r: u8,
     sb: &SubbandGeom,
@@ -443,31 +446,11 @@ fn precinct_subband_cb_rect(
     (cbx0, cby0, cbx1 - cbx0, cby1 - cby0)
 }
 
-/// Encode a single-layer LRCP packet stream for one tile-component (with default `PPx=15, PPy=15` precincts).
-pub fn encode_single_layer_lrcp_packets(
-    tile: Rect,
-    nl: u8,
-    xcb: u8,
-    ycb: u8,
-    subbands: &[SubbandGeom],
-    cb_grid_dims: &[(usize, usize)],
-    codeblocks: &[Vec<EncPacketCodeblock<'_>>],
-) -> Result<Vec<u8>, EncodeError> {
-    let prec_sizes = vec![(15u8, 15u8); nl as usize + 1];
-    encode_single_layer_lrcp_packets_with_precincts(
-        tile,
-        nl,
-        xcb,
-        ycb,
-        &prec_sizes,
-        subbands,
-        cb_grid_dims,
-        codeblocks,
-    )
-}
-
 /// Encode a single-layer LRCP packet stream for one tile-component with explicit per-resolution precinct exponents.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "encodes single-layer LRCP packets from tile rect, decomposition levels, code-block/precinct geometry, and encoded code-blocks"
+)]
 pub(crate) fn encode_single_layer_lrcp_packets_with_precincts(
     tile: Rect,
     nl: u8,
@@ -1010,7 +993,10 @@ impl TileTier2Layout {
     /// when header parsing (including `EPH` boundary checks when `is_partial_probe` is true)
     /// succeeds, so retrying with a larger probe buffer on `Err(DecodeError::Truncated)` is
     /// always safe.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "parses a J2K packet header using layer/resolution/precinct coordinates and COD/COC coding-style flags"
+    )]
     pub fn parse_packet_header(
         &mut self,
         pkt_data: &[u8],
@@ -1190,7 +1176,10 @@ impl TileTier2Layout {
 
 /// Decode all packets of a tile-component across arbitrary progression orders, layers, precincts,
 /// SOP/EPH markers, and `TERMALL`/`BYPASS` segments.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "decodes all tile packets from codestream slice, tile rect, progression/coding flags, precinct sizes, and subband geometry"
+)]
 pub fn decode_tile_packets(
     data: &[u8],
     tile: Rect,
@@ -1210,7 +1199,10 @@ pub fn decode_tile_packets(
 }
 
 /// Decode tile packets while skipping packet-body allocation for codeblocks where `needed_cbs[si][cb]` is false.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "extends decode_tile_packets with an optional code-block filter mask for partial ROI decoding"
+)]
 pub fn decode_tile_packets_filtered(
     data: &[u8],
     tile: Rect,

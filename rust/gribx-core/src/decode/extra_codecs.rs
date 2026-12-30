@@ -20,7 +20,6 @@ use crate::header::SubmessageRef;
 /// - `tpl[6..6 + 2 * mv]`: `levelValues` lookup table (`mv` entries of `u16` BE)
 ///
 /// Coded level `0` maps to `missing_value`; coded levels `1..=mv` map to `levelValues[idx - 1] * 10^(-decimalScaleFactor)`.
-#[allow(clippy::too_many_arguments)]
 pub fn decode_grib2_run_length(
     tpl: &[u8],
     payload: &[u8],
@@ -97,7 +96,10 @@ pub fn decode_grib2_run_length(
         levels.push(raw * d);
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "RLE run flusher updates coded/output cursors with level table, bitmap, and missing-value fill in place"
+    )]
     fn flush_rle_run(
         lvl: usize,
         count: usize,
@@ -174,7 +176,10 @@ pub fn decode_grib2_run_length(
 
     impl RleDecoderState {
         #[inline(always)]
-        #[allow(clippy::too_many_arguments)]
+        #[expect(
+            clippy::too_many_arguments,
+            reason = "RLE token stepper takes template bounds, level lookup table, bitmap, and output slice directly"
+        )]
         fn step_token(
             &mut self,
             tok: usize,
@@ -335,7 +340,6 @@ pub fn decode_grib2_run_length(
 /// - `tpl[9..13]`: `preProcessingParameter` `b` (`f32` BE)
 ///
 /// Reconstructs `exp(((raw * 2^E) + R) * 10^(-D)) - b` for valid points.
-#[allow(clippy::too_many_arguments)]
 pub fn decode_grib2_log_simple(
     tpl: &[u8],
     payload: &[u8],
@@ -480,7 +484,10 @@ pub fn decode_grib2_log_simple(
 /// - `sec4[22]`: `physicalFlag1`, `sec4[23]`: `physicalFlag2`
 /// - `sec4[24 .. 24 + 4*(NC1+NC2)]`: optional coordinate coefficients (`NC1 + NC2` 4-byte floats)
 /// - followed by simple-packed data values.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "GRIB1 matrix decoder takes section 4 bytes, submessage metadata, scaling factors, bitmap, and output buffer"
+)]
 pub fn decode_grib1_matrix(
     sec4: &[u8],
     sub: &SubmessageRef,

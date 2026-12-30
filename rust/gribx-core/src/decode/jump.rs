@@ -160,17 +160,6 @@ impl BitmapJumpIndex {
         let mask = !0u64 << (64 - rem);
         base + (word & mask).count_ones() as usize
     }
-
-    /// Number of valid points in `[start .. start + len)` in O(1) time.
-    #[inline]
-    pub fn count_range(&self, bmp: &BitmapRef<'_>, start: usize, len: usize) -> usize {
-        if len == 0 {
-            return 0;
-        }
-        let r0 = self.rank(bmp, start);
-        let r1 = self.rank(bmp, start.saturating_add(len));
-        r1.saturating_sub(r0)
-    }
 }
 
 #[inline]
@@ -1134,7 +1123,6 @@ impl<'a, T: FloatSlot, const UNIT_D: bool> CcsdsSampleSink for ScaledFloatSink<'
 }
 
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
 fn write_decoded_ccsds_block<S: CcsdsSampleSink>(
     sink: &mut S,
     samples_written: usize,
@@ -1257,7 +1245,10 @@ pub(crate) fn decode_ccsds_aec_into(
 }
 
 /// Zero-allocation fused CCSDS 121.0-B-3 decoder streaming directly into `OutputSlice`.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CCSDS/AEC decoder takes template flags, block/RSI parameters, GRIB scaling factors, and output slice"
+)]
 pub(crate) fn decode_ccsds_aec_to_output(
     payload: &[u8],
     bpv: u8,
@@ -3558,7 +3549,10 @@ pub fn get_or_build_jump_plan<'a>(
         })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "generic batch range decoder takes file backing, metadata, cached jump plans, decode options, and output slice"
+)]
 fn decode_ranges_batch_slice<T: OutputSliceElement>(
     file: &GribFile,
     metas: &[SubmessageMeta],
@@ -3631,7 +3625,10 @@ fn decode_ranges_batch_slice<T: OutputSliceElement>(
 /// optionally scattering deduplicated range points via `gather_map` into each `row_stride` row.
 ///
 /// Honors `crate::planner::run_with_scoped_threads` and avoids spawning Rayon tasks when `msg_indices.len() <= 1`.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public batch range decoder forwards file backing, metadata, cached jump plans, decode options, and output buffer"
+)]
 pub fn decode_ranges_batch(
     file: &GribFile,
     metas: &[SubmessageMeta],
@@ -3741,7 +3738,10 @@ pub fn decode_ranges_batch(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "simple-packing range unpacker takes bit width, value count, GRIB scaling factors, range specs, and output slice"
+)]
 pub(crate) fn unpack_simple_ranges(
     packed: &[u8],
     bpv: u8,
@@ -3792,7 +3792,10 @@ pub(crate) fn unpack_simple_ranges(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "hot-path range unpacker takes pre-hoisted scaling terms, chunk offsets, and output cursor"
+)]
 #[inline]
 fn unpack_simple_range_at(
     chunk: &[u8],
@@ -4350,7 +4353,10 @@ fn make_byte_range(
 /// Decode requested `ranges` using ONLY fetched [`SubmessageByteRange`] payload chunks
 /// plus message headers (`sec1` for GRIB1, `sec4`/`sec5` in `data_header`), without
 /// needing the full Section 7 / Section 4 payload.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "sliced-payload decoder takes edition, headers, grid info, decode options, byte slices, ranges, and output buffer"
+)]
 pub fn decode_submessage_sliced_payload(
     edition: u8,
     sec1: Option<&[u8]>,
@@ -4376,7 +4382,10 @@ pub fn decode_submessage_sliced_payload(
 
 /// Decode requested `ranges` using ONLY fetched [`SubmessageByteRange`] payload chunks,
 /// optional Section 6 (GRIB2) / Section 3 (GRIB1) bitmap, and message headers.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "bitmap-aware sliced-payload decoder extends decode_submessage_sliced_payload with an optional bitmap"
+)]
 pub fn decode_submessage_sliced_payload_with_bitmap(
     edition: u8,
     sec1: Option<&[u8]>,

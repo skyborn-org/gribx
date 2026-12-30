@@ -44,7 +44,10 @@ fn fill_constant_or_missing(
 }
 
 #[inline]
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "generic sample writer takes unpacked iterator, GRIB scaling factors, bitmap, and output slice"
+)]
 fn write_scaled_samples<I>(
     mut raw_samples: I,
     n_points: usize,
@@ -191,7 +194,10 @@ pub fn decode_grib2_jpeg2000(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "GRIB2 JPEG2000 inner decoder receives template, payload, submessage metadata, safety cap, bitmap, and output buffer"
+)]
 pub(crate) fn decode_grib2_jpeg2000_inner(
     tpl: &[u8],
     payload: &[u8],
@@ -409,7 +415,10 @@ pub fn decode_grib2_png(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "GRIB2 PNG inner decoder receives template, payload, submessage metadata, safety cap, bitmap, and output buffer"
+)]
 pub(crate) fn decode_grib2_png_inner(
     tpl: &[u8],
     payload: &[u8],

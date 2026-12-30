@@ -536,13 +536,6 @@ impl GeoPolygon {
         coalesce_lon_intervals(out);
     }
 
-    /// Return sorted, coalesced longitude intervals in `[0.0, 360.0]` at latitude `lat`.
-    pub fn lon_intervals_at_lat(&self, lat: f64) -> Vec<(f64, f64)> {
-        let mut out = Vec::new();
-        self.lon_intervals_at_lat_into(lat, &mut out);
-        out
-    }
-
     /// Test whether `(lat, lon)` lies inside or on the boundary of this polygon.
     #[inline]
     pub fn contains_point(&self, lat: f64, lon: f64) -> bool {
@@ -1955,7 +1948,10 @@ pub fn validate_grid_hash(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "generic grouped-range decoder takes file backing, metadata, cached jump plans, per-message ranges, options, and output"
+)]
 fn decode_grouped_ranges_slice<T: OutputSliceElement>(
     file: &GribFile,
     metas: &[SubmessageMeta],
@@ -2050,7 +2046,10 @@ fn decode_grouped_ranges_slice<T: OutputSliceElement>(
 
 /// Execute grouped per-message moving-window partial decodes in one parallel Rust pass,
 /// returning a flat packed `Vec<f64>` concatenated in request order.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public f64 grouped-range decoder forwards file backing, metadata, jump plans, ranges, options, and output buffer"
+)]
 pub fn decode_grouped_ranges_f64(
     file: &GribFile,
     metas: &[SubmessageMeta],
@@ -2078,7 +2077,10 @@ pub fn decode_grouped_ranges_f64(
 }
 
 /// Execute grouped per-message moving-window partial decodes in one parallel Rust pass (`f32`).
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public f32 grouped-range decoder forwards file backing, metadata, jump plans, ranges, options, and output buffer"
+)]
 pub fn decode_grouped_ranges_f32(
     file: &GribFile,
     metas: &[SubmessageMeta],

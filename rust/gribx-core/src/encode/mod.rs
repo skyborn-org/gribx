@@ -338,35 +338,6 @@ impl EncodePool {
             })
         }
     }
-
-    /// Encode `jobs` in bounded parallel wavefronts and stream directly into `writer`.
-    pub fn write_wavefront<W: Write + Send>(
-        &self,
-        jobs: &[EncodeJob<'_>],
-        writer: &mut W,
-        path_for_err: &str,
-    ) -> Result<usize, EncodeError> {
-        let fallback = self.config.default_options;
-        crate::planner::run_with_thread_cap(self.config.effective_thread_cap(), || {
-            write_wavefronts(
-                jobs,
-                self.config.wavefront_bytes,
-                estimate_job_output_bytes,
-                writer,
-                path_for_err,
-                |slice| {
-                    let run_one = |job: &EncodeJob<'_>| -> Result<Vec<u8>, EncodeError> {
-                        run_encode_job(job, fallback, false).map(|(b, _)| b)
-                    };
-                    if slice.len() <= 1 {
-                        slice.iter().map(run_one).collect()
-                    } else {
-                        slice.par_iter().map(run_one).collect()
-                    }
-                },
-            )
-        })
-    }
 }
 
 #[inline]
