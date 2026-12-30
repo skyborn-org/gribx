@@ -459,3 +459,93 @@ updates:
     assert any("/fuzz" in e and "dependabot.yml" in e for e in errs)
     assert not any("rust/extra" in e for e in errs)
     assert not any("docs-only" in e for e in errs)
+
+
+def test_workflow_concurrency_passes_on_repo() -> None:
+    assert guardrails.scan_workflow_concurrency(REPO_ROOT) == []
+
+
+def test_workflow_concurrency_source_and_scan(tmp_path: pathlib.Path) -> None:
+    assert (
+        guardrails.check_workflow_concurrency_source(
+            """name: Valid Mapping
+on: [workflow_dispatch]
+concurrency: # serialize runs
+  group: ${{ github.workflow }} # comment
+  cancel-in-progress: false
+jobs: {}
+""",
+            ".github/workflows/valid-mapping.yml",
+        )
+        == []
+    )
+    assert (
+        guardrails.check_workflow_concurrency_source(
+            """name: Valid Shorthand
+on: [workflow_dispatch]
+concurrency: my-group # inline comment
+jobs: {}
+""",
+            ".github/workflows/valid-shorthand.yml",
+        )
+        == []
+    )
+    assert (
+        guardrails.check_workflow_concurrency_source(
+            """name: Valid Flow
+on: [workflow_dispatch]
+concurrency: { group: "flow-group", cancel-in-progress: false }
+jobs: {}
+""",
+            ".github/workflows/valid-flow.yml",
+        )
+        == []
+    )
+
+    for bad_label, bad_source in [
+        (
+            "missing.yml",
+            "name: Missing\non: [workflow_dispatch]\njobs:\n  build:\n    runs-on: ubuntu-24.04\n",
+        ),
+        (
+            "commented.yml",
+            "name: Commented\non: [workflow_dispatch]\n# concurrency:\n#   group: test\njobs: {}\n",
+        ),
+        (
+            "job-level-only.yml",
+            (
+                "name: JobOnly\non: [workflow_dispatch]\njobs:\n  build:\n"
+                "    concurrency:\n      group: job-group\n"
+            ),
+        ),
+        (
+            "empty-group.yml",
+            'name: EmptyGroup\non: [workflow_dispatch]\nconcurrency:\n  group: "" # empty\njobs: {}\n',
+        ),
+        (
+            "no-group-key.yml",
+            "name: NoGroup\non: [workflow_dispatch]\nconcurrency:\n  cancel-in-progress: false\njobs: {}\n",
+        ),
+        (
+            "empty-flow.yml",
+            "name: EmptyFlow\non: [workflow_dispatch]\nconcurrency: {}\njobs: {}\n",
+        ),
+    ]:
+        errs = guardrails.check_workflow_concurrency_source(bad_source, f".github/workflows/{bad_label}")
+        assert len(errs) == 1, f"expected error for {bad_label}, got {errs}"
+        assert bad_label in errs[0]
+
+    wf_dir = tmp_path / ".github" / "workflows"
+    wf_dir.mkdir(parents=True)
+    (wf_dir / "good.yml").write_text(
+        "name: Good\non: [workflow_dispatch]\nconcurrency:\n  group: good-group\njobs: {}\n",
+        encoding="utf-8",
+    )
+    (wf_dir / "bad.yaml").write_text(
+        "name: Bad\non: [workflow_dispatch]\njobs: {}\n",
+        encoding="utf-8",
+    )
+    scan_errs = guardrails.scan_workflow_concurrency(tmp_path)
+    assert len(scan_errs) == 1
+    assert ".github/workflows/bad.yaml" in scan_errs[0]
+    assert not any("good.yml" in e for e in scan_errs)

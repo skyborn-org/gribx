@@ -842,6 +842,114 @@ def scan_workflow_pinning(root: pathlib.Path) -> list[str]:
     return errors
 
 
+def _strip_yaml_comment(text: str) -> str:
+    """Strip an unquoted YAML comment (starting at '#' preceded by whitespace or SOL)."""
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_single:
+            if ch == "'":
+                if i + 1 < n and text[i + 1] == "'":
+                    i += 2
+                    continue
+                in_single = False
+        elif in_double:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+        else:
+            if ch == "'":
+                in_single = True
+            elif ch == '"':
+                in_double = True
+            elif ch == "#" and (i == 0 or text[i - 1].isspace()):
+                return text[:i].strip()
+        i += 1
+    return text.strip()
+
+
+def _parse_yaml_scalar(raw: str) -> str:
+    """Return a normalized non-null YAML scalar value, or empty string if missing/null."""
+    cleaned = _strip_yaml_comment(raw)
+    if not cleaned:
+        return ""
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in {"'", '"'}:
+        return cleaned[1:-1].strip()
+    if cleaned.lower() in {"null", "~"}:
+        return ""
+    return cleaned
+
+
+def check_workflow_concurrency_source(source: str, label: str) -> list[str]:
+    """Check one workflow source for a top-level concurrency block with a non-empty group."""
+    in_concurrency = False
+    concurrency_indent: int | None = None
+    has_group = False
+
+    for raw_line in source.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        if indent == 0:
+            if in_concurrency:
+                break
+            if ":" not in stripped:
+                continue
+            key, rest = stripped.split(":", 1)
+            if key.strip() != "concurrency":
+                continue
+            rest_clean = _strip_yaml_comment(rest)
+            if rest_clean:
+                if rest_clean.startswith("{") and rest_clean.endswith("}"):
+                    for part in rest_clean[1:-1].split(","):
+                        if ":" in part:
+                            k, v = part.split(":", 1)
+                            if k.strip() == "group" and _parse_yaml_scalar(v):
+                                return []
+                    break
+                if _parse_yaml_scalar(rest_clean):
+                    return []
+                break
+            in_concurrency = True
+            continue
+        if in_concurrency:
+            if concurrency_indent is None:
+                concurrency_indent = indent
+            if indent == concurrency_indent and ":" in stripped:
+                key, rest = stripped.split(":", 1)
+                if key.strip() == "group" and _parse_yaml_scalar(rest):
+                    has_group = True
+                    break
+
+    if has_group:
+        return []
+    return [
+        f"{label}: missing top-level 'concurrency' block with a non-empty 'group' — "
+        "add top-level concurrency to serialize overlapping workflow runs"
+    ]
+
+
+def scan_workflow_concurrency(root: pathlib.Path) -> list[str]:
+    """Fail if any GitHub Actions workflow lacks a top-level concurrency block with a non-empty group."""
+    errors: list[str] = []
+    for path in _iter_tracked_files(root, (".github/workflows",)):
+        if path.suffix not in {".yml", ".yaml"}:
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        rel = path.relative_to(root).as_posix()
+        errors.extend(check_workflow_concurrency_source(text, rel))
+    return errors
+
+
 def _glob_to_regex(pattern: str) -> re.Pattern[str]:
     """Convert a GitHub Actions path glob pattern (supporting **, *, ?) to a regex."""
     parts: list[str] = ["^"]
@@ -1094,6 +1202,7 @@ def run_all(root: pathlib.Path, base_ref: str | None = None) -> list[str]:
     errors.extend(scan_test_filename_issue_suffixes(root))
     errors.extend(scan_roadmap_stage_filenames(root))
     errors.extend(scan_workflow_pinning(root))
+    errors.extend(scan_workflow_concurrency(root))
     errors.extend(scan_standalone_manifest_coverage(root))
     if base_ref:
         errors.extend(scan_pr_diff(root, base_ref))
