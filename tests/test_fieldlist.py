@@ -989,3 +989,387 @@ print("INSPECT_LAZY_OK")
     )
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert "INSPECT_LAZY_OK" in proc.stdout
+
+
+def test_order_by_kwargs_custom_value_lists_and_backwards_compat(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import gribx
+
+    items = _encode_heterogeneous_messages()
+    grib_path = tmp_path / "order_by_ext.grib"
+    grib_path.write_bytes(b"".join(raw for _, _, raw in items))
+    fl = gribx.open_fieldlist(grib_path)
+
+    # Ensure order_by never decodes Section 7 payloads
+    def fail_decode(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("order_by must not decode Section 7")
+
+    monkeypatch.setattr(gribx.GribIndex, "decode_one", fail_decode)
+    monkeypatch.setattr(gribx.GribIndex, "decode_batch", fail_decode)
+
+    # Keyword arguments with custom value-order list + descending direction
+    sub_g2 = fl.sel(edition=2, step=0.0)
+    ordered_kw = sub_g2.order_by(shortName=["z", "t"], level="descending")
+    assert ordered_kw.metadata("shortName", "level") == [
+        ("z", 850),
+        ("z", 500),
+        ("z", 200),
+        ("t", 850),
+        ("t", 500),
+        ("t", 200),
+    ]
+
+    # Mapping form with custom value-order tuple + direction string
+    ordered_map = sub_g2.order_by({"shortName": ("z", "t"), "level": "descending"})
+    assert ordered_map.metadata("shortName", "level") == ordered_kw.metadata("shortName", "level")
+
+    # Unlisted values placed deterministically after listed values
+    ordered_unlisted = fl.sel(step=0.0).order_by(shortName=["z"], level="asc")
+    short_names = ordered_unlisted.metadata("shortName")
+    assert short_names[:3] == ["z", "z", "z"]
+    # Unlisted shortNames ("2t", "t") sorted deterministically after "z"
+    assert short_names[3:] == ["2t", "t", "t", "t", "t"]
+
+    # Duplicate values in custom order list keep first occurrence priority
+    ordered_dup = sub_g2.order_by(level=[500, 850, 500], shortName="asc")
+    assert ordered_dup.metadata("level", "shortName") == [
+        (500, "t"),
+        (500, "z"),
+        (850, "t"),
+        (850, "z"),
+        (200, "t"),
+        (200, "z"),
+    ]
+
+    # Mixed positional + keyword arguments and existing ascending=False behavior
+    ordered_pos_desc = sub_g2.order_by("level", ascending=False)
+    assert ordered_pos_desc.metadata("level") == [850, 850, 500, 500, 200, 200]
+
+    ordered_mixed = sub_g2.order_by("shortName", level=[500, 200, 850])
+    assert ordered_mixed.metadata("shortName", "level") == [
+        ("t", 500),
+        ("t", 200),
+        ("t", 850),
+        ("z", 500),
+        ("z", 200),
+        ("z", 850),
+    ]
+
+    # Empty FieldList
+    assert len(gribx.FieldList().order_by(shortName=["u", "v"], level="desc")) == 0
+
+    # Validation errors
+    with pytest.raises(ValueError, match="at least one metadata key"):
+        fl.order_by()
+    with pytest.raises(ValueError, match="unsupported sort direction"):
+        fl.order_by(level="sideways")
+    with pytest.raises(TypeError, match="unsupported sort direction"):
+        fl.order_by(level=123)
+    with pytest.raises(TypeError, match="unsupported sort direction"):
+        fl.order_by({"level": 123})
+
+
+def test_unique_and_get_single_multi_empty_and_zero_decode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import gribx
+
+    items = _encode_heterogeneous_messages()
+    p1 = tmp_path / "part1.grib"
+    p2 = tmp_path / "part2.grib"
+    p1.write_bytes(b"".join(raw for _, _, raw in items[:4]))
+    p2.write_bytes(b"".join(raw for _, _, raw in items[4:]))
+
+    fl_single = gribx.open_fieldlist(b"".join(raw for _, _, raw in items))
+    fl_multi = gribx.open_fieldlist([p1, p2])
+    fl_empty = gribx.FieldList()
+
+    def fail_decode(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("unique/get must not decode Section 7")
+
+    monkeypatch.setattr(gribx.GribIndex, "decode_one", fail_decode)
+    monkeypatch.setattr(gribx.GribIndex, "decode_batch", fail_decode)
+
+    for fl in (fl_single, fl_multi):
+        # Single-key unique -> list
+        assert fl.unique("shortName") == ["2t", "t", "z"]
+        assert fl.unique("level") == [0, 200, 500, 850]
+
+        # Multi-key unique (variadic and sequence) -> dict
+        multi_u = fl.unique("shortName", "edition")
+        assert multi_u == {"shortName": ["2t", "t", "z"], "edition": [1, 2]}
+        assert fl.unique(["shortName", "edition"]) == multi_u
+
+        # sort=False preserves first-seen order
+        unsorted_levels = fl.unique("level", sort=False)
+        assert isinstance(unsorted_levels, list)
+        assert unsorted_levels[0] == 0
+        assert set(unsorted_levels) == {0, 200, 500, 850}
+
+        # No-arg unique -> all metadata keys dict
+        all_u = fl.unique()
+        assert isinstance(all_u, dict)
+        assert "shortName" in all_u and all_u["shortName"] == ["2t", "t", "z"]
+
+        # FieldList.get matches Field.get across all entries
+        assert fl.get("shortName") == [f.get("shortName") for f in fl]
+        assert fl.get("missingMetaKey", "fallback") == ["fallback"] * len(fl)
+        assert fl.get("level:str") == [str(lv) for lv in fl.get("level")]
+
+    # Empty FieldList
+    assert fl_empty.unique("shortName") == []
+    assert fl_empty.unique("shortName", "level") == {"shortName": [], "level": []}
+    assert fl_empty.unique() == {}
+    assert fl_empty.get("shortName") == []
+    assert fl_empty.get("missingKey", "fallback") == []
+
+
+def test_fieldlist_latlons_and_data_uniform_and_heterogeneous_grids(tmp_path: Path) -> None:
+    import gribx
+
+    items = _encode_heterogeneous_messages()
+    p1 = tmp_path / "g1.grib"
+    p2 = tmp_path / "g2.grib"
+    p1.write_bytes(b"".join(raw for _, _, raw in items[:2]))  # GRIB1
+    p2.write_bytes(b"".join(raw for _, _, raw in items[2:6]))  # GRIB2, same 5x8 grid
+
+    fl_single = gribx.open_fieldlist(p2)
+    fl_multi = gribx.open_fieldlist([p1, p2])  # GRIB1 + GRIB2 on identical 5x8 grid
+    fl_empty = gribx.FieldList()
+
+    # Empty FieldList
+    e_lats, e_lons = fl_empty.latlons()
+    assert e_lats.shape == (0,) and e_lons.shape == (0,)
+    assert fl_empty.data().shape == (0,)
+    assert fl_empty.data(dtype="float32").dtype == np.float32
+
+    for fl in (fl_single, fl_multi):
+        lats, lons = fl.latlons()
+        f0_lats, f0_lons = fl[0].latlons()
+        np.testing.assert_allclose(lats, f0_lats)
+        np.testing.assert_allclose(lons, f0_lons)
+        assert lats.shape == (5, 8) and lons.shape == (5, 8)
+
+        flat_lats, flat_lons = fl.latlons(flatten=True)
+        assert flat_lats.shape == (40,) and flat_lons.shape == (40,)
+
+        stacked = fl.data()
+        assert stacked.dtype == np.float64
+        assert stacked.shape == (2 + len(fl), 5, 8)
+        np.testing.assert_allclose(stacked[0], lats)
+        np.testing.assert_allclose(stacked[1], lons)
+        np.testing.assert_allclose(stacked[2:], fl.to_numpy(dtype="float64"))
+
+        stacked_flat = fl.data(dtype="float32", flatten=True)
+        assert stacked_flat.dtype == np.float32
+        assert stacked_flat.shape == (2 + len(fl), 40)
+
+    # Heterogeneous grid shape mismatch -> ValueError with guidance
+    diff_shape_raw = gribx.encode_grib2_message(
+        np.ones((2, 3), dtype=np.float64).ravel(),
+        {
+            **_make_grid(3, 2),
+            "shortName": "t",
+            "typeOfLevel": "surface",
+            "level": 0,
+            "dataDate": 20240703,
+            "dataTime": 0,
+            "startStep": 0,
+            "endStep": 0,
+        },
+    )
+    mixed_shape = fl_single + gribx.open_fieldlist(diff_shape_raw)
+    with pytest.raises(ValueError, match=r"uniform grid.*\.sel\(\.\.\.\)"):
+        mixed_shape.latlons()
+    with pytest.raises(ValueError, match=r"uniform grid.*\.sel\(\.\.\.\)"):
+        mixed_shape.data()
+
+    # Same shape (5x8) but shifted coordinates -> ValueError with guidance
+    shifted_grid_raw = gribx.encode_grib2_message(
+        np.ones((5, 8), dtype=np.float64).ravel(),
+        {
+            **_make_grid(8, 5, lat0=60.0, lon0=10.0),
+            "shortName": "t",
+            "typeOfLevel": "surface",
+            "level": 0,
+            "dataDate": 20240703,
+            "dataTime": 0,
+            "startStep": 0,
+            "endStep": 0,
+        },
+    )
+    mixed_coords = fl_single + gribx.open_fieldlist(shifted_grid_raw)
+    with pytest.raises(ValueError, match=r"heterogeneous grid coordinates.*\.sel\(\.\.\.\)"):
+        mixed_coords.latlons()
+    with pytest.raises(ValueError, match=r"heterogeneous grid coordinates.*\.sel\(\.\.\.\)"):
+        mixed_coords.data()
+
+
+def test_fieldlist_to_datatree_single_multi_empty_and_missing_datatree(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import xarray as xr
+    import gribx
+
+    items = _encode_heterogeneous_messages()
+    full_path = tmp_path / "dt_full.grib"
+    full_path.write_bytes(b"".join(raw for _, _, raw in items))
+    p1 = tmp_path / "dt_p1.grib"
+    p2 = tmp_path / "dt_p2.grib"
+    p1.write_bytes(b"".join(raw for _, _, raw in items[:2]))
+    p2.write_bytes(b"".join(raw for _, _, raw in items[2:]))
+
+    fl_single = gribx.open_fieldlist(full_path)
+    fl_multi = gribx.open_fieldlist([p1, p2])
+
+    # Single-source fast path matches gribx.open_datatree
+    with fl_single.to_datatree() as dt_single, gribx.open_datatree(full_path) as dt_ref:
+        assert isinstance(dt_single, xr.DataTree)
+        assert set(dt_single.children.keys()) == set(dt_ref.children.keys())
+        for child_name in dt_ref.children:
+            assert set(dt_single[child_name].data_vars) == set(dt_ref[child_name].data_vars)
+            for vname in dt_ref[child_name].data_vars:
+                np.testing.assert_allclose(
+                    dt_single[child_name][vname].values,
+                    dt_ref[child_name][vname].values,
+                )
+
+    # Filtered single-source subset with group selection
+    with fl_single.sel(edition=2).to_datatree(group="/isobaricInhPa") as dt_grp:
+        assert isinstance(dt_grp, xr.DataTree)
+        assert set(dt_grp.data_vars) == {"t", "z"}
+
+    # Multi-source fallback matches gribx.open_datatree
+    with fl_multi.to_datatree() as dt_multi, gribx.open_datatree(full_path) as dt_ref:
+        assert isinstance(dt_multi, xr.DataTree)
+        assert set(dt_multi.children.keys()) == set(dt_ref.children.keys())
+
+    # Empty FieldList -> empty root DataTree
+    with gribx.FieldList().to_datatree() as dt_empty:
+        assert isinstance(dt_empty, xr.DataTree)
+        assert len(dt_empty.children) == 0
+
+    # Clear ImportError when xarray lacks DataTree
+    import builtins
+    import gribx.xarray_plugin as xp
+
+    real_import = builtins.__import__
+
+    def block_dt_common(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "xarray.backends.common":
+            raise ImportError("simulated older xarray")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", block_dt_common)
+    monkeypatch.setattr(xp.xr, "DataTree", None, raising=False)
+    with pytest.raises(ImportError, match=r"DataTree.*pip install"):
+        fl_single.sel(edition=2, level=500).to_datatree()
+
+
+def test_fieldlist_to_pandas_full_grid_point_and_missing_pandas(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pd = pytest.importorskip("pandas")
+    import gribx
+
+    items = _encode_heterogeneous_messages()
+    grib_path = tmp_path / "to_pandas.grib"
+    grib_path.write_bytes(b"".join(raw for _, _, raw in items))
+    fl = gribx.open_fieldlist(grib_path)
+
+    sub = fl.sel(edition=2, shortName="t", step=0.0).order_by("level")
+    lats, lons = sub.latlons()
+
+    # Full-grid export with metadata columns and datetime
+    df_full = sub.to_pandas(columns=["shortName", "level"])
+    assert isinstance(df_full, pd.DataFrame)
+    assert list(df_full.columns) == ["lat", "lon", "value", "datetime", "shortName", "level"]
+    assert len(df_full) == len(sub) * lats.size
+    np.testing.assert_allclose(df_full["lat"].to_numpy()[: lats.size], lats.ravel())
+    np.testing.assert_allclose(df_full["lon"].to_numpy()[: lons.size], lons.ravel())
+    np.testing.assert_allclose(df_full["value"].to_numpy(), sub.to_numpy(dtype="float64").ravel())
+    assert pd.api.types.is_datetime64_any_dtype(df_full["datetime"])
+    assert list(df_full["level"].unique()) == [200, 500, 850]
+
+    # Single-point export (exact grid point and wrapped negative longitude)
+    target_lat = float(lats[1, 6])
+    target_lon = float(lons[1, 6])
+    df_pt = sub.to_pandas(latitude=target_lat, longitude=target_lon - 360.0, columns="level")
+    assert len(df_pt) == len(sub)
+    assert list(df_pt.columns) == ["lat", "lon", "value", "datetime", "level"]
+    np.testing.assert_allclose(df_pt["lat"].to_numpy(), target_lat)
+    np.testing.assert_allclose(df_pt["lon"].to_numpy(), target_lon)
+    expected_vals = sub.to_numpy(dtype="float64")[:, 1, 6]
+    np.testing.assert_allclose(df_pt["value"].to_numpy(), expected_vals)
+
+    # include_datetime=False omits datetime column
+    df_no_dt = sub.to_pandas(latitude=target_lat, longitude=target_lon, include_datetime=False)
+    assert list(df_no_dt.columns) == ["lat", "lon", "value"]
+
+    # Empty FieldList
+    df_empty = gribx.FieldList().to_pandas(columns=["shortName"])
+    assert isinstance(df_empty, pd.DataFrame)
+    assert len(df_empty) == 0
+    assert list(df_empty.columns) == ["lat", "lon", "value", "datetime", "shortName"]
+
+    # Partial lat/lon raises ValueError
+    with pytest.raises(ValueError, match="both latitude and longitude"):
+        sub.to_pandas(latitude=10.0)
+
+    # Missing pandas raises clear ImportError with installation guidance
+    import builtins
+
+    real_import = builtins.__import__
+
+    def block_pandas(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "pandas" or name.startswith("pandas."):
+            raise ImportError("No module named 'pandas'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", block_pandas)
+    with pytest.raises(ImportError, match=r"pip install pandas"):
+        sub.to_pandas()
+
+
+def test_fieldlist_extended_metadata_ops_stay_lazy_no_heavy_imports(tmp_path: Path) -> None:
+    items = _encode_heterogeneous_messages()
+    grib_path = tmp_path / "lazy_ext.grib"
+    grib_path.write_bytes(b"".join(raw for _, _, raw in items))
+
+    env = os.environ.copy()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    pythonpath_parts = [str(_REPO_SRC)]
+    existing_pp = env.get("PYTHONPATH")
+    if existing_pp:
+        pythonpath_parts.append(existing_pp)
+    env["PYTHONPATH"] = os.pathsep.join(pythonpath_parts)
+
+    code = f"""
+import sys
+import gribx
+import gribx.fieldlist
+
+fl = gribx.open_fieldlist({str(grib_path)!r})
+ordered = fl.order_by(shortName=["z", "t"], level="descending")
+uniq_sn = ordered.unique("shortName", sort=False)
+uniq_pair = ordered.unique("shortName", "level")
+levels = ordered.get("level")
+assert uniq_sn[0] == "z" and "level" in uniq_pair and len(levels) == len(fl)
+heavy = sorted({{"numpy", "xarray", "pandas", "dask"}} & set(sys.modules))
+assert not heavy, f"heavy deps imported eagerly: {{heavy}}"
+print("FIELDLIST_LAZY_OK")
+"""
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        env=env,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "FIELDLIST_LAZY_OK" in proc.stdout
