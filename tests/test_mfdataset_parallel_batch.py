@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import pickle
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -568,3 +571,355 @@ def test_mfdataset_duck_typed_arrays_and_lazy_index_opening(
     assert unpickled_single.arrays[0]._index is None
     assert unpickled_single.arrays[1]._index is not None
     assert unpickled_single.arrays[2]._index is None
+
+
+class _RemoteTestServer:
+    """Minimal range-capable HTTP server tracking concurrent in-flight requests."""
+
+    def __init__(self, blobs: dict[str, bytes]) -> None:
+        self.blobs = blobs
+        self.delay_s = 0.0
+        self.lock = threading.Lock()
+        self.in_flight = 0
+        self.peak_in_flight = 0
+        self.requests = 0
+
+        parent = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def do_HEAD(self) -> None:
+                data = parent.blobs.get(self.path)
+                if data is None:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Accept-Ranges", "bytes")
+                self.end_headers()
+
+            def do_GET(self) -> None:
+                data = parent.blobs.get(self.path)
+                if data is None:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                delay = parent.delay_s
+                if delay > 0.0:
+                    with parent.lock:
+                        parent.in_flight += 1
+                        parent.requests += 1
+                        if parent.in_flight > parent.peak_in_flight:
+                            parent.peak_in_flight = parent.in_flight
+                    try:
+                        time.sleep(delay)
+                    finally:
+                        with parent.lock:
+                            parent.in_flight -= 1
+                rng = self.headers.get("Range")
+                if rng and rng.startswith("bytes="):
+                    spec = rng[6:].split(",", 1)[0].strip()
+                    s_str, e_str = spec.split("-", 1)
+                    start = int(s_str) if s_str else 0
+                    end = min(int(e_str) if e_str else len(data) - 1, len(data) - 1)
+                    chunk = data[start : end + 1]
+                    self.send_response(206)
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
+                    self.send_header("Content-Length", str(len(chunk)))
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.end_headers()
+                    self.wfile.write(chunk)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Accept-Ranges", "bytes")
+                self.end_headers()
+                self.wfile.write(data)
+
+        class _Server(ThreadingHTTPServer):
+            daemon_threads = True
+            block_on_close = False
+
+        self._srv = _Server(("127.0.0.1", 0), _Handler)
+        self.base_url = f"http://127.0.0.1:{self._srv.server_address[1]}"
+        self._thread = threading.Thread(target=self._srv.serve_forever, daemon=True)
+        self._thread.start()
+
+    def reset_stats(self, *, delay_s: float = 0.0) -> None:
+        with self.lock:
+            self.in_flight = 0
+            self.peak_in_flight = 0
+            self.requests = 0
+        self.delay_s = delay_s
+
+    def close(self) -> None:
+        self._srv.shutdown()
+        self._srv.server_close()
+
+
+def test_mfdataset_remote_concurrent_slice_equivalence_and_pickle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ni, nj = 20, 11
+    grid = _make_regular_ll_grid(ni, nj)
+    blobs: dict[str, bytes] = {}
+    n_files = 5
+
+    for f_i in range(n_files):
+        msgs = []
+        for local_t in range(2):
+            hour = f_i * 2 + local_t
+            for lvl in (500, 850):
+                vals = _make_field(nj, ni, seed=hour * 13 + lvl, with_nan=(f_i == 2 and lvl == 850))
+                msgs.append(
+                    gribx.encode_grib2_message(
+                        vals,
+                        {
+                            **grid,
+                            "shortName": "t",
+                            "typeOfLevel": "isobaricInhPa",
+                            "level": lvl,
+                            "dataDate": 20240601,
+                            "dataTime": hour * 100,
+                            "step": 0,
+                        },
+                        packing="simple",
+                        bits_per_value=16,
+                    )
+                )
+        blobs[f"/r_{f_i:02d}.grib2"] = b"".join(msgs)
+
+    srv = _RemoteTestServer(blobs)
+    try:
+        urls = [f"{srv.base_url}/r_{f_i:02d}.grib2" for f_i in range(n_files)]
+        ds_remote = gribx.open_mfdataset(
+            urls, parallel=True, chunks=None, backend_kwargs={"values_dtype": np.float64}
+        )
+        try:
+            mf_arr = ds_remote._variables["t"]._data.array
+            assert isinstance(mf_arr, GribxMultiFileArray)
+
+            # Collect sequential reference by disabling remote parallelization
+            with monkeypatch.context() as m:
+                m.setattr(GribxMultiFileArray, "_can_parallelize_remote_tasks", lambda self, tasks: False)
+                seq_full = ds_remote["t"].values
+                seq_sub = ds_remote["t"].isel(time=slice(1, 8), isobaricInhPa=1).values
+                seq_stride = ds_remote["t"].isel(time=slice(0, 10, 3)).values
+                seq_neg = ds_remote["t"].isel(time=slice(8, 1, -2)).values
+                seq_rev = ds_remote["t"].isel(time=slice(None, None, -1)).values
+                seq_reg = (
+                    ds_remote["t"]
+                    .isel(time=slice(1, 9, 2), latitude=slice(2, 8), longitude=slice(3, 15))
+                    .values
+                )
+
+            # Concurrent remote slices must match sequential bit-for-bit (including NaNs)
+            np.testing.assert_array_equal(ds_remote["t"].values, seq_full)
+            np.testing.assert_array_equal(
+                ds_remote["t"].isel(time=slice(1, 8), isobaricInhPa=1).values, seq_sub
+            )
+            np.testing.assert_array_equal(ds_remote["t"].isel(time=slice(0, 10, 3)).values, seq_stride)
+            np.testing.assert_array_equal(ds_remote["t"].isel(time=slice(8, 1, -2)).values, seq_neg)
+            np.testing.assert_array_equal(ds_remote["t"].isel(time=slice(None, None, -1)).values, seq_rev)
+            np.testing.assert_array_equal(
+                ds_remote["t"].isel(time=slice(1, 9, 2), latitude=slice(2, 8), longitude=slice(3, 15)).values,
+                seq_reg,
+            )
+
+            # New-axis stacking over remote arrays
+            mf_new = GribxMultiFileArray(mf_arr.arrays, concat_axis=0, new_axis=True)
+            extra = (0,) * (len(mf_arr.shape) - 4)
+            with monkeypatch.context() as m:
+                m.setattr(GribxMultiFileArray, "_can_parallelize_remote_tasks", lambda self, tasks: False)
+                seq_new = mf_new._getitem(
+                    (slice(None), slice(None), *extra, slice(None), slice(None), slice(None))
+                )
+                seq_new_rev = mf_new._getitem(
+                    (slice(None, None, -2), 1, *extra, slice(None), slice(2, 7), slice(4, 12))
+                )
+            np.testing.assert_array_equal(
+                mf_new._getitem((slice(None), slice(None), *extra, slice(None), slice(None), slice(None))),
+                seq_new,
+            )
+            np.testing.assert_array_equal(
+                mf_new._getitem((slice(None, None, -2), 1, *extra, slice(None), slice(2, 7), slice(4, 12))),
+                seq_new_rev,
+            )
+
+            # Pickled / unpickled remote GribxMultiFileArray remains picklable and matches bit-for-bit
+            unpickled = pickle.loads(pickle.dumps(mf_arr))
+            assert all(arr._index is None for arr in unpickled.arrays)
+            unpickled_out = unpickled._getitem((slice(None), *extra, slice(None), slice(None), slice(None)))
+            np.testing.assert_array_equal(unpickled_out, seq_full)
+        finally:
+            ds_remote.close()
+    finally:
+        srv.close()
+
+
+def test_mfdataset_remote_concurrent_latency_and_worker_cap() -> None:
+    ni, nj = 16, 9
+    grid = _make_regular_ll_grid(ni, nj)
+    n_files = 8
+    delay_s = 0.04
+    blobs: dict[str, bytes] = {}
+    for f_i in range(n_files):
+        vals = _make_field(nj, ni, seed=f_i + 1)
+        blobs[f"/lat_{f_i:02d}.grib2"] = gribx.encode_grib2_message(
+            vals,
+            {
+                **grid,
+                "shortName": "t",
+                "typeOfLevel": "surface",
+                "level": 0,
+                "dataDate": 20240601,
+                "dataTime": f_i * 100,
+                "step": 0,
+            },
+            packing="simple",
+            bits_per_value=16,
+        )
+
+    srv = _RemoteTestServer(blobs)
+    try:
+        urls = [f"{srv.base_url}/lat_{f_i:02d}.grib2" for f_i in range(n_files)]
+        ds = gribx.open_mfdataset(
+            urls, parallel=True, chunks=None, backend_kwargs={"values_dtype": np.float64}
+        )
+        try:
+            # Contiguous concat across 8 remote files with 40 ms delay per range request:
+            # sequential sum >= 320 ms; concurrent 8-worker fetch completes well below that.
+            srv.reset_stats(delay_s=delay_s)
+            t0 = time.perf_counter()
+            out = ds["t"].values
+            elapsed = time.perf_counter() - t0
+            assert out.shape == (n_files, nj, ni)
+            assert srv.peak_in_flight > 1
+            assert srv.peak_in_flight <= mf_mod._MAX_REMOTE_OPEN_WORKERS
+            assert elapsed < n_files * delay_s * 0.75
+
+            # Strided concat also executes concurrently
+            srv.reset_stats(delay_s=delay_s)
+            out_strided = ds["t"].isel(time=slice(None, None, 2)).values
+            assert out_strided.shape == (4, nj, ni)
+            assert srv.peak_in_flight > 1
+
+            # New-axis stacking also executes concurrently
+            mf_arr = ds._variables["t"]._data.array
+            assert isinstance(mf_arr, GribxMultiFileArray)
+            mf_new = GribxMultiFileArray(mf_arr.arrays, concat_axis=0, new_axis=True)
+            srv.reset_stats(delay_s=delay_s)
+            extra = (0,) * (len(mf_arr.shape) - 3)
+            out_new = mf_new._getitem((slice(None), *extra, slice(None), slice(None), slice(None)))
+            assert out_new.shape[0] == n_files
+            assert srv.peak_in_flight > 1
+        finally:
+            ds.close()
+    finally:
+        srv.close()
+
+
+def test_mfdataset_remote_inline_fallbacks_and_deterministic_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ni, nj = 16, 9
+    grid = _make_regular_ll_grid(ni, nj)
+    blobs: dict[str, bytes] = {}
+    local_files: list[Path] = []
+    for f_i in range(3):
+        raw = gribx.encode_grib2_message(
+            _make_field(nj, ni, seed=f_i + 1),
+            {
+                **grid,
+                "shortName": "t",
+                "typeOfLevel": "surface",
+                "level": 0,
+                "dataDate": 20240601,
+                "dataTime": f_i * 100,
+                "step": 0,
+            },
+            packing="simple",
+            bits_per_value=16,
+        )
+        blobs[f"/fb_{f_i}.grib2"] = raw
+        p = tmp_path / f"local_{f_i}.grib2"
+        p.write_bytes(raw)
+        local_files.append(p)
+
+    def forbid_pool(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("ThreadPoolExecutor must not be created for local or single-file slices")
+
+    # 1. Local-only regional fallback must run inline without ThreadPoolExecutor
+    ds_local = gribx.open_mfdataset(local_files, chunks=None, backend_kwargs={"values_dtype": np.float64})
+    try:
+        with monkeypatch.context() as m:
+            m.setattr(mf_mod, "ThreadPoolExecutor", forbid_pool)
+            reg_local = ds_local["t"].isel(latitude=slice(1, 5), longitude=slice(2, 8)).values
+            assert reg_local.shape == (3, 4, 6)
+    finally:
+        ds_local.close()
+
+    srv = _RemoteTestServer(blobs)
+    try:
+        urls = [f"{srv.base_url}/fb_{f_i}.grib2" for f_i in range(3)]
+        ds_rem = gribx.open_mfdataset(
+            urls, parallel=True, chunks=None, backend_kwargs={"values_dtype": np.float64}
+        )
+        try:
+            mf_arr = ds_rem._variables["t"]._data.array
+            assert isinstance(mf_arr, GribxMultiFileArray)
+
+            # 2. Single-file remote slice must run inline without ThreadPoolExecutor
+            with monkeypatch.context() as m:
+                m.setattr(mf_mod, "ThreadPoolExecutor", forbid_pool)
+                single_out = ds_rem["t"].isel(time=slice(1, 2)).values
+                assert single_out.shape == (1, nj, ni)
+
+            # 3. Custom non-thread-safe remote source must fall back to sequential execution
+            class _UnsafeSource:
+                pass
+
+            orig_sources = [arr.index._source for arr in mf_arr.arrays]
+            try:
+                mf_arr.arrays[1].index._source = _UnsafeSource()
+                assert not mf_arr._can_parallelize_remote_tasks([(0, ()), (1, ())])
+            finally:
+                for arr, src in zip(mf_arr.arrays, orig_sources):
+                    arr.index._source = src
+
+            # 4. Deterministic error propagation: raise first exception in submission order after workers finish
+            completed: list[int] = []
+            comp_lock = threading.Lock()
+
+            def _make_failing_getitem(f_idx: int) -> Any:
+                def _getitem(_self: Any, _key: Any) -> np.ndarray:
+                    if f_idx == 0:
+                        time.sleep(0.03)
+                        with comp_lock:
+                            completed.append(0)
+                        raise ValueError("first-task-error")
+                    if f_idx == 1:
+                        with comp_lock:
+                            completed.append(1)
+                        raise RuntimeError("second-task-error")
+                    time.sleep(0.04)
+                    with comp_lock:
+                        completed.append(2)
+                    return np.zeros((1, nj, ni), dtype=np.float64)
+
+                return _getitem
+
+            with monkeypatch.context() as m:
+                for i, arr in enumerate(mf_arr.arrays):
+                    m.setattr(arr, "__getitem__", _make_failing_getitem(i).__get__(arr, type(arr)))
+                with pytest.raises(ValueError, match="first-task-error"):
+                    mf_arr._eval_per_file_slices([(0, ()), (1, ()), (2, ())])
+            assert sorted(completed) == [0, 1, 2]
+        finally:
+            ds_rem.close()
+    finally:
+        srv.close()
