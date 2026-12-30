@@ -369,7 +369,10 @@ fn pack_grib1_scan(
     Ok((u8::from(i_neg) << 7) | (u8::from(j_pos) << 6) | (u8::from(j_consec) << 5))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "serializes GRIB1 Section 2 lat/lon GDS body directly from WMO octet fields and resolution flags"
+)]
 fn write_grib1_latlon_body_with_flags(
     s2: &mut [u8],
     drt: u8,
@@ -398,7 +401,10 @@ fn write_grib1_latlon_body_with_flags(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "serializes GRIB1 Section 2 lat/lon GDS body from grid dimensions, bounds, increments, and uv-relative flag"
+)]
 fn write_grib1_latlon_body(
     s2: &mut [u8],
     drt: u8,
@@ -1425,7 +1431,6 @@ fn append_grib1_section3_from_bitmap_bytes(
     s3[6..6 + copy_len].copy_from_slice(&bmp[..copy_len]);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn assemble_grib1_ieee(
     s1: &mut [u8],
     s2: Option<&[u8]>,
@@ -1507,7 +1512,6 @@ fn assemble_grib1_ieee(
     Ok(out)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn assemble_grib1_second_order(
     s1: &mut [u8],
     s2: Option<&[u8]>,
@@ -1734,7 +1738,6 @@ fn assemble_grib1_second_order(
     Ok(out)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn assemble_grib1_message(
     s1: &mut [u8],
     s2: Option<&[u8]>,

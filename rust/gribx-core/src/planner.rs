@@ -374,7 +374,10 @@ pub fn parse_parallelism(
 }
 
 /// Determine host/scheduler CPU allocation excluding per-process `RAYON_NUM_THREADS`.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "accepts explicit SLURM/PBS/LSF/SGE scheduler environment variables for deterministic unit testing"
+)]
 pub fn allocation_parallelism_with_node(
     slurm_cpus_per_task: Option<&str>,
     slurm_cpus_on_node: Option<&str>,
@@ -1137,7 +1140,10 @@ pub fn parse_lsf_memory_limit(raw: &str, unit_for_limits: Option<&str>) -> Optio
 }
 
 /// Resolve HPC batch scheduler memory limits across Slurm, PBS, LSF, and SGE.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "accepts explicit SLURM/PBS/LSF/SGE memory environment variables for deterministic unit testing"
+)]
 pub fn parse_hpc_memory_limit_full(
     slurm_mem_per_node: Option<&str>,
     slurm_mem_per_cpu: Option<&str>,
@@ -2371,7 +2377,10 @@ fn build_env_recommendations(
 }
 
 /// Plan safe per-worker I/O budget, decode/write wavefront sizing, and concurrency limits.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public I/O budget planner mirrors Python plan_io_budget keyword arguments"
+)]
 pub fn plan_io_budget(
     message_count: usize,
     points_per_message: usize,
@@ -2412,7 +2421,10 @@ pub fn plan_io_budget(
 }
 
 /// Plan safe per-worker I/O budget with an explicit filesystem `target_path` for storage probing.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "extends plan_io_budget with an explicit filesystem path for storage-tier probing"
+)]
 pub fn plan_io_budget_with_path(
     message_count: usize,
     points_per_message: usize,
@@ -2496,7 +2508,10 @@ pub fn plan_io_budget_with_path(
 }
 
 /// Deterministic environment-injected I/O budget planner.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "deterministic core planner accepts explicit memory, topology, storage, and environment overrides for testing"
+)]
 pub fn plan_io_budget_with_env(
     message_count: usize,
     points_per_message: usize,
@@ -2798,7 +2813,10 @@ pub fn plan_io_budget_with_env(
 
 /// Plan a safe multi-worker process and Rayon thread pool configuration from live
 /// OS/cgroup/scheduler memory, cooperative leases, and CPU limits.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public worker-pool planner mirrors Python plan_worker_pool keyword arguments"
+)]
 pub fn plan_worker_pool(
     task_count: Option<usize>,
     per_worker_base_bytes: u64,
@@ -2865,7 +2883,10 @@ pub fn plan_worker_pool(
 }
 
 /// Deterministic environment-injected worker-pool sizing helper.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "deterministic worker-pool planner accepts explicit host memory, CPU, and environment overrides for testing"
+)]
 pub fn plan_worker_pool_with_env(
     task_count: Option<usize>,
     per_worker_base_bytes: u64,
@@ -3180,7 +3201,10 @@ pub fn plan_worker_pool_with_env(
 }
 
 /// Closed-loop runtime RSS governor adjusting the next I/O wave rows and wavefront byte cap.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public closed-loop wavefront governor mirrors Python adjust_io_wavefront keyword arguments"
+)]
 pub fn adjust_io_wavefront(
     current_wave_rows: usize,
     current_wavefront_bytes: usize,
@@ -3227,7 +3251,10 @@ pub fn adjust_io_wavefront(
 }
 
 /// Deterministic environment-injected closed-loop runtime RSS governor.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "deterministic wavefront governor accepts explicit RSS, ceiling, and environment overrides for testing"
+)]
 pub fn adjust_io_wavefront_with_env(
     current_wave_rows: usize,
     current_wavefront_bytes: usize,

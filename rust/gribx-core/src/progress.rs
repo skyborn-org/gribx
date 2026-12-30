@@ -362,7 +362,10 @@ impl ProgressReporter {
     }
 
     /// Construct a progress reporter with explicit mode, rank/target metadata, and throttles (no global state).
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "constructs progress renderer directly from explicit display mode, terminal capability, and throttling options"
+    )]
     pub fn with_mode_options(
         label: &'static str,
         compression_name: &'static str,

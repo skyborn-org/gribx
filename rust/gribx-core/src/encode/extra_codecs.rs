@@ -275,7 +275,10 @@ fn append_spectral_simple_sections_5_6_7_inner(
 /// Packs the pentagonal subset `(0..=sub_k, 0..=sub_k)` as uncompressed IEEE `f32`
 /// pairs in the Section 7 prefix (`unpackedSubsetPrecision = 1`), applies Laplacian
 /// scaling `(n*(n+1))^p` to the remaining spectral coefficients, and simple-packs them.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public spectral complex encoder accepts WMO Template 5.51 truncation, sub-truncation, precision, and Laplacian parameters"
+)]
 #[inline]
 pub fn append_spectral_complex_sections_5_6_7<'a>(
     out: &mut Vec<u8>,
@@ -305,7 +308,10 @@ pub fn append_spectral_complex_sections_5_6_7<'a>(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "monomorphic spectral complex encoder mirrors append_spectral_complex_sections_5_6_7 parameters"
+)]
 fn append_spectral_complex_sections_5_6_7_inner(
     out: &mut Vec<u8>,
     values: InputValues<'_>,
@@ -557,7 +563,6 @@ fn append_spectral_complex_sections_5_6_7_inner(
 /// - `sec5[20..24]`: `laplacianScalingFactor` (`0`)
 /// - `sec5[24..28]`: `TS` (`(j + 1) * (j + 2)`)
 /// - `sec5[28]`: `unpackedSubsetPrecision` (`1` = IEEE 32-bit, `2` = IEEE 64-bit)
-#[allow(clippy::too_many_arguments)]
 #[inline]
 pub fn append_spectral_ieee_sections_5_6_7<'a>(
     out: &mut Vec<u8>,

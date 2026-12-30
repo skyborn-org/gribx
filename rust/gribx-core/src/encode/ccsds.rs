@@ -950,7 +950,10 @@ pub fn append_ccsds_sections_5_6_7(
 
 /// Encode GRIB2 Sections 5 (`5.42`), 6, and 7 directly into `out`, optionally capturing
 /// [`JumpInfo`] (exact RSI bit offsets) in a single pass with zero bitstream re-scan.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CCSDS encoder appends Sections 5-7 using explicit bit depth, decimal scale, AEC block/RSI/flags, and optional JumpInfo output"
+)]
 pub fn append_ccsds_sections_5_6_7_with_jump_info(
     out: &mut Vec<u8>,
     values: InputValues<'_>,
