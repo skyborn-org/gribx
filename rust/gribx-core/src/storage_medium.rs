@@ -104,16 +104,6 @@ impl StorageMedium {
             Self::Unknown => "unknown",
         }
     }
-
-    /// Map medium classification to optional rotational-device hint (`None` for network/tape/unknown).
-    #[inline]
-    pub fn is_rotational(self) -> Option<bool> {
-        match self {
-            Self::Rotational => Some(true),
-            Self::SolidState => Some(false),
-            Self::NetworkOrTape | Self::Unknown => None,
-        }
-    }
 }
 
 /// Coarse classification of the filesystem backing a file or directory.

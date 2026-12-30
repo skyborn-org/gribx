@@ -1796,19 +1796,6 @@ impl RotMatrix {
     }
 
     #[inline(always)]
-    fn apply_sincos(&self, sin_lat: f64, cos_lat: f64, sin_lon: f64, cos_lon: f64) -> (f64, f64) {
-        let xd = cos_lon * cos_lat;
-        let yd = sin_lon * cos_lat;
-        let zd = sin_lat;
-
-        let x = self.m00 * xd + self.m01 * yd + self.m02 * zd;
-        let y = self.m10 * xd + self.m11 * yd + self.m12 * zd;
-        let z = (self.m20 * xd + self.m22 * zd).clamp(-1.0, 1.0);
-
-        (z.asin() * RAD2DEG, y.atan2(x) * RAD2DEG - self.angle_of_rot)
-    }
-
-    #[inline(always)]
     fn apply_sincos_rounded(
         &self,
         sin_lat: f64,
@@ -1831,21 +1818,6 @@ impl RotMatrix {
             ((lon_raw * 1_000_000.0) as f32).round() as f64 / 1_000_000.0 - self.angle_of_rot;
         (rounded_lat, rounded_lon)
     }
-}
-
-/// Port of `ecCodes` `unrotate` (`grib_geography.cc:279-330`) in full `f64` precision.
-#[inline]
-pub fn unrotate_point_f64(
-    inlat: f64,
-    inlon: f64,
-    angle_of_rot: f64,
-    south_pole_lat: f64,
-    south_pole_lon: f64,
-) -> (f64, f64) {
-    let (sin_lat, cos_lat) = (inlat * DEG2RAD).sin_cos();
-    let (sin_lon, cos_lon) = (inlon * DEG2RAD).sin_cos();
-    RotMatrix::from_south_pole(south_pole_lat, south_pole_lon, angle_of_rot)
-        .apply_sincos(sin_lat, cos_lat, sin_lon, cos_lon)
 }
 
 /// Port of `ecCodes` `unrotate` matching `grib_geography.cc:325` microdegree `f32` rounding.

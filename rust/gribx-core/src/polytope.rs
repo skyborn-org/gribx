@@ -536,13 +536,6 @@ impl GeoPolygon {
         coalesce_lon_intervals(out);
     }
 
-    /// Return sorted, coalesced longitude intervals in `[0.0, 360.0]` at latitude `lat`.
-    pub fn lon_intervals_at_lat(&self, lat: f64) -> Vec<(f64, f64)> {
-        let mut out = Vec::new();
-        self.lon_intervals_at_lat_into(lat, &mut out);
-        out
-    }
-
     /// Test whether `(lat, lon)` lies inside or on the boundary of this polygon.
     #[inline]
     pub fn contains_point(&self, lat: f64, lon: f64) -> bool {

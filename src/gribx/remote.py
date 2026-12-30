@@ -1565,13 +1565,6 @@ def _compile_entry_matcher(
     return _matches
 
 
-def _match_entry(
-    entry: Mapping[str, Any],
-    filter_by_keys: Mapping[str, Any] | Callable[[Mapping[str, Any]], bool] | None,
-) -> bool:
-    return _compile_entry_matcher(filter_by_keys)(entry)
-
-
 def _normalize_lon_range(lon_arr: np.ndarray, lo: float, hi: float) -> np.ndarray:
     """Return boolean mask of ``lon_arr`` points inside ``[lo, hi]`` modulo 360 degrees."""
     import numpy as np
@@ -4261,10 +4254,6 @@ def _resolve_values_dtype_spec(dataset_kwargs: Mapping[str, Any]) -> tuple[Any, 
     if raw is None:
         raw = np.float32
     return raw, hypercube.resolve_values_dtype(raw)
-
-
-def _resolve_values_dtype(dataset_kwargs: Mapping[str, Any]) -> np.dtype[Any]:
-    return _resolve_values_dtype_spec(dataset_kwargs)[1]
 
 
 def _finalize_full_fetch_sync(

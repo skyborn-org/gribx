@@ -270,15 +270,6 @@ fn parse_bool_env(raw: Option<&str>) -> Option<bool> {
     }
 }
 
-/// Resolve whether cooperative host leases should be consulted.
-pub fn resolve_cooperative_leases(explicit: Option<bool>) -> bool {
-    if let Some(v) = explicit {
-        return v;
-    }
-    let env_val = first_nonempty_env(&["GRIBX_COOPERATIVE_LEASES", "SKYBORN_COOPERATIVE_LEASES"]);
-    parse_bool_env(env_val.as_deref()).unwrap_or(false)
-}
-
 /// Parse Slurm CPU allocation string (e.g. `"16"`, `"16(x2)"`, `"16(x2),8"`, `"4,4"`)
 /// for a given `node_id` (from `SLURM_NODEID`, defaulting to `0`).
 pub fn parse_slurm_cpu_count(raw: &str, node_id: usize) -> Option<usize> {
@@ -356,21 +347,6 @@ pub fn parse_lsf_mcpu_hosts(raw: Option<&str>, local_host: Option<&str>) -> Opti
         i += 2;
     }
     first_count
-}
-
-/// Parse effective CPU concurrency from environment strings and hardware count.
-pub fn parse_parallelism(
-    rayon_threads: Option<&str>,
-    slurm_cpus: Option<&str>,
-    pbs_ncpus: Option<&str>,
-    hw_cpus: usize,
-) -> usize {
-    for raw in [rayon_threads, slurm_cpus, pbs_ncpus].into_iter().flatten() {
-        if let Some(n) = parse_hpc_cpu_count(Some(raw)) {
-            return n;
-        }
-    }
-    hw_cpus.max(1)
 }
 
 /// Determine host/scheduler CPU allocation excluding per-process `RAYON_NUM_THREADS`.

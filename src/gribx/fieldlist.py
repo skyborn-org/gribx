@@ -789,11 +789,6 @@ def _resolve_catalog_meta_key(
     raise KeyError(item)
 
 
-def _matches_catalog_key(meta: Mapping[str, Any], key: str, expected: Any) -> bool:
-    """Evaluate a ``FieldList.sel()`` predicate against a SQLite catalog metadata row."""
-    return _compile_field_filter(key, expected, catalog=True)(meta)
-
-
 def _materialize_catalog_slot_groups(
     src_and_slots: Sequence[tuple[_SourceRef, list[int]]],
 ) -> None:

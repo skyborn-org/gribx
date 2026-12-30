@@ -44,11 +44,6 @@ pub fn yyyymmdd_to_days(date: i64) -> i64 {
     days_from_civil(y, m, d)
 }
 
-pub fn days_to_yyyymmdd(days: i64) -> i64 {
-    let (y, m, d) = civil_from_days(days);
-    y * 10_000 + m * 100 + d
-}
-
 /// Exact port of `ecCodes` `G1Date.cc:49-57`.
 pub fn grib1_date(century: i64, year_of_century: i64, month: i64, day: i64) -> i64 {
     if year_of_century == 255 && day == 255 && (1..=12).contains(&month) {

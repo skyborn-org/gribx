@@ -225,12 +225,6 @@ impl PositionedFileSource {
         })
     }
 
-    /// Wrap an already-open [`File`] and cache its byte length.
-    pub fn from_file(file: File) -> io::Result<Self> {
-        let len = file.metadata()?.len();
-        Ok(Self { file, len })
-    }
-
     /// Return the underlying [`File`] reference.
     #[inline]
     pub fn file(&self) -> &File {
@@ -488,13 +482,6 @@ impl<'a, S: ByteRangeSource + ?Sized> CountingRangeSource<'a, S> {
             bytes_read: AtomicU64::new(0),
             read_calls: AtomicUsize::new(0),
         }
-    }
-
-    /// Record logical bytes read externally (e.g. from an already-buffered contiguous slice).
-    #[inline]
-    pub fn record_bytes(&self, bytes: u64, calls: usize) {
-        self.bytes_read.fetch_add(bytes, Ordering::Relaxed);
-        self.read_calls.fetch_add(calls, Ordering::Relaxed);
     }
 
     /// Total bytes read through this wrapper so far.

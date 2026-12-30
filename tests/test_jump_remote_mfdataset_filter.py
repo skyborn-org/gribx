@@ -299,7 +299,7 @@ def _make_range_handler(
     stop_event: threading.Event | None = None,
 ):
     class _Handler(BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        def log_message(self, format: str, *args: Any) -> None:
             return
 
         def _safe_write(self, payload: bytes) -> None:
