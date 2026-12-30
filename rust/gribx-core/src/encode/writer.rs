@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use gribx_registry::Registry;
-use rayon::prelude::*;
 
 use crate::decode::JumpInfo;
 use crate::encode::grib1::{
@@ -1006,8 +1005,8 @@ impl GribStreamWriter {
             let encoded: Vec<Vec<u8>> = if chunk.len() <= 1 {
                 chunk.iter().map(run_one).collect::<Result<Vec<_>, _>>()?
             } else {
-                crate::planner::run_with_thread_cap(thread_cap, || {
-                    chunk.par_iter().map(run_one).collect::<Result<Vec<_>, _>>()
+                crate::parallel::run_with_thread_cap(thread_cap, || {
+                    crate::parallel::par_try_collect(chunk.len(), 1, |idx| run_one(&chunk[idx]))
                 })?
             };
             for msg in &encoded {

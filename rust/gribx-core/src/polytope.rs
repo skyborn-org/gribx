@@ -4,8 +4,6 @@
 
 use std::sync::{Arc, OnceLock};
 
-use rayon::prelude::*;
-
 use crate::bitstream::OutputSliceElement;
 use crate::decode::{
     decode_grib_ranges, get_or_build_jump_plan, DecodeOptions, JumpPlan, RangeSpec,
@@ -1996,8 +1994,6 @@ fn decode_grouped_ranges_slice<T: OutputSliceElement>(
             msg: "row_offsets length smaller than msg_indices + 1".to_string(),
         });
     }
-    let mut row_slices: Vec<&mut [T]> = Vec::with_capacity(msg_indices.len());
-    let mut rest = out_flat;
     let mut cursor = 0usize;
     for row_i in 0..msg_indices.len() {
         let start = row_offsets[row_i];
@@ -2009,18 +2005,15 @@ fn decode_grouped_ranges_slice<T: OutputSliceElement>(
                 ),
             });
         }
-        let (_, after_skip) = rest.split_at_mut(start - cursor);
-        let (row_slice, tail) = after_skip.split_at_mut(end - start);
-        row_slices.push(row_slice);
-        rest = tail;
         cursor = end;
     }
 
-    crate::planner::run_with_scoped_threads(|| {
-        row_slices
-            .into_par_iter()
-            .enumerate()
-            .try_for_each(|(row_i, slice)| {
+    crate::parallel::run_with_scoped_threads(|| {
+        crate::parallel::par_var_chunks_mut_try(
+            out_flat,
+            &row_offsets[..msg_indices.len() + 1],
+            1,
+            |row_i, slice| {
                 if slice.is_empty() {
                     return Ok(());
                 }
@@ -2040,7 +2033,8 @@ fn decode_grouped_ranges_slice<T: OutputSliceElement>(
                     &per_msg_ranges[row_i],
                     &mut os,
                 )
-            })
+            },
+        )
     })
 }
 

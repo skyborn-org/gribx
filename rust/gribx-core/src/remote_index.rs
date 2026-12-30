@@ -7,7 +7,6 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use gribx_registry::Registry;
-use rayon::prelude::*;
 
 use crate::error::HeaderError;
 use crate::header::{GribFile, SubmessageMeta};
@@ -738,14 +737,12 @@ pub fn scan_files_metadata_parallel_with_options(
     read_pv: bool,
     skip_corrupted: bool,
 ) -> Vec<Result<(PathBuf, Vec<SubmessageMeta>), HeaderError>> {
-    paths
-        .par_iter()
-        .map(|path| {
-            let gf = GribFile::open_with_options(path, skip_corrupted)?;
-            let metas = gf.resolve_all_meta(reg, prefer_local_concepts, read_pv);
-            Ok((path.clone(), metas))
-        })
-        .collect()
+    crate::parallel::par_collect(paths.len(), 1, |idx| {
+        let path = &paths[idx];
+        let gf = GribFile::open_with_options(path, skip_corrupted)?;
+        let metas = gf.resolve_all_meta(reg, prefer_local_concepts, read_pv);
+        Ok((path.clone(), metas))
+    })
 }
 
 // ---------------------------------------------------------------------------
