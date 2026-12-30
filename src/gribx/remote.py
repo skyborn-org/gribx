@@ -26,6 +26,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import weakref
 from collections.abc import (
     Awaitable,
     Callable,
@@ -217,6 +218,27 @@ def _resolve_sync_max_concurrency(
     if max_concurrency < 1:
         raise ValueError(f"max_concurrency must be >= 1, got {max_concurrency!r}")
     return max_concurrency
+
+
+def _resolve_manifest_max_concurrency(
+    max_concurrency: int | None,
+    *,
+    has_custom_fetcher: bool,
+) -> int:
+    if max_concurrency is not None:
+        return _resolve_sync_max_concurrency(max_concurrency, has_custom_fetcher=has_custom_fetcher)
+    if has_custom_fetcher:
+        return 1
+    active: Mapping[str, Any] | None = None
+    try:
+        from .planner import current_resource_budget
+
+        active = current_resource_budget()
+    except (ImportError, AttributeError, RuntimeError):
+        active = None
+    if isinstance(active, Mapping) and active.get("num_workers") is not None:
+        return max(1, min(_DEFAULT_MAX_CONCURRENCY, int(active["num_workers"])))
+    return _DEFAULT_MAX_CONCURRENCY
 
 
 def _next_pow2(value: int) -> int:
@@ -5522,6 +5544,7 @@ class GribManifestStore(MutableMapping[str, bytes]):
         allow_env_proxy: bool = False,
         prefer_local: bool = False,
         definitions_path: list[str] | None = None,
+        max_concurrency: int | None = None,
     ) -> None:
         self.zarr_format = int(zarr_format)
         self.version = self.zarr_format
@@ -5533,6 +5556,11 @@ class GribManifestStore(MutableMapping[str, bytes]):
         self._allow_env_proxy = bool(allow_env_proxy)
         self._prefer_local = bool(prefer_local)
         self._definitions_path = definitions_path
+        self._explicit_max_concurrency = max_concurrency
+        self._max_concurrency = _resolve_manifest_max_concurrency(
+            max_concurrency,
+            has_custom_fetcher=fetcher is not None,
+        )
 
         self.arrays: dict[str, dict[str, Any]] = {k: dict(v) for k, v in arrays.items()}
         self._array_v2_meta: dict[str, dict[str, Any]] = {k: dict(v) for k, v in array_v2_meta.items()}
@@ -5723,27 +5751,27 @@ class GribManifestStore(MutableMapping[str, bytes]):
             return arr_out
         return arr_out.reshape(chunk_shape)
 
-    def as_zarr_store(self) -> Any:
+    def as_zarr_store(self, *, max_concurrency: int | None = None) -> Any:
         """Return a Zarr v2/v3 compatible Store object backed by this manifest."""
         zarr = _import_optional_package("zarr", feature="Zarr store adapter")
         major = int(str(getattr(zarr, "__version__", "2")).split(".", 1)[0])
         if major < 3:
             return self
-        return _wrap_zarr_v3_store(self)
+        return _wrap_zarr_v3_store(self, max_concurrency=max_concurrency)
 
-    def open_zarr(self, mode: str = "r") -> Any:
+    def open_zarr(self, mode: str = "r", *, max_concurrency: int | None = None) -> Any:
         """Open this virtual manifest store as a ``zarr.Group`` (requires optional ``zarr``)."""
         if mode != "r":
             raise PermissionError("GribManifestStore is read-only; use mode='r'")
         zarr = _import_optional_package("zarr", feature="GribManifestStore.open_zarr")
-        return zarr.open_group(self.as_zarr_store(), mode="r")
+        return zarr.open_group(self.as_zarr_store(max_concurrency=max_concurrency), mode="r")
 
-    def to_xarray(self, **kwargs: Any) -> Any:
+    def to_xarray(self, *, max_concurrency: int | None = None, **kwargs: Any) -> Any:
         """Open this virtual manifest store as an ``xarray.Dataset`` (requires ``xarray`` and ``zarr``)."""
         xr = _import_optional_package("xarray", feature="GribManifestStore.to_xarray")
         _import_optional_package("zarr", feature="GribManifestStore.to_xarray")
         open_kwargs = {"engine": "zarr", "consolidated": False, "decode_timedelta": True, **kwargs}
-        return xr.open_dataset(self.as_zarr_store(), **open_kwargs)
+        return xr.open_dataset(self.as_zarr_store(max_concurrency=max_concurrency), **open_kwargs)
 
     def to_virtualizarr(self) -> Any:
         """Convert into a ``virtualizarr.manifests.ManifestStore`` (requires optional ``virtualizarr``)."""
@@ -5853,10 +5881,26 @@ class GribManifestStore(MutableMapping[str, bytes]):
         return len(self._iter_all_keys())
 
 
-def _wrap_zarr_v3_store(manifest_store: GribManifestStore) -> Any:
+def _wrap_zarr_v3_store(
+    manifest_store: GribManifestStore,
+    *,
+    max_concurrency: int | None = None,
+) -> Any:
     """Wrap ``GribManifestStore`` into a ``zarr.abc.store.Store`` when Zarr v3 is installed."""
     abc_store_mod = _import_optional_package("zarr.abc.store", feature="Zarr v3 Store", package_name="zarr")
     store_cls = getattr(abc_store_mod, "Store")
+    if max_concurrency is not None:
+        eff_max_concurrency = _resolve_manifest_max_concurrency(
+            max_concurrency,
+            has_custom_fetcher=manifest_store._fetcher is not None,
+        )
+    elif getattr(manifest_store, "_explicit_max_concurrency", None) is not None:
+        eff_max_concurrency = manifest_store._max_concurrency
+    else:
+        eff_max_concurrency = _resolve_manifest_max_concurrency(
+            None,
+            has_custom_fetcher=manifest_store._fetcher is not None,
+        )
 
     class _ZarrV3ManifestAdapter(store_cls):  # type: ignore[misc, valid-type]
         supports_writes = False
@@ -5864,16 +5908,37 @@ def _wrap_zarr_v3_store(manifest_store: GribManifestStore) -> Any:
         supports_listing = True
         supports_partial_writes = False
 
-        def __init__(self, inner: GribManifestStore) -> None:
+        def __init__(self, inner: GribManifestStore, *, concurrency: int) -> None:
             try:
                 super().__init__(read_only=True)
             except TypeError:
                 super().__init__()
             self._inner = inner
             self._is_open = True
+            self._max_concurrency = concurrency
+            self._sem_lock = threading.Lock()
+            self._loop_semaphores: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
+                weakref.WeakKeyDictionary()
+            )
 
         def __eq__(self, other: object) -> bool:
-            return isinstance(other, _ZarrV3ManifestAdapter) and other._inner is self._inner
+            return (
+                isinstance(other, _ZarrV3ManifestAdapter)
+                and other._inner is self._inner
+                and other._max_concurrency == self._max_concurrency
+            )
+
+        def _get_semaphore(self) -> asyncio.Semaphore:
+            loop = asyncio.get_running_loop()
+            with self._sem_lock:
+                try:
+                    sem = self._loop_semaphores.get(loop)
+                    if sem is None:
+                        sem = asyncio.Semaphore(self._max_concurrency)
+                        self._loop_semaphores[loop] = sem
+                    return sem
+                except TypeError:
+                    return asyncio.Semaphore(self._max_concurrency)
 
         @staticmethod
         def _slice_byte_range(raw: bytes, byte_range: Any) -> bytes:
@@ -5902,10 +5967,32 @@ def _wrap_zarr_v3_store(manifest_store: GribManifestStore) -> Any:
                     "zarr.core.buffer", feature="Zarr v3 Store", package_name="zarr"
                 )
                 prototype = buf_mod.default_buffer_prototype()
-            try:
-                raw = self._inner[key]
-            except KeyError:
-                return None
+            meta_raw = self._inner._meta_bytes.get(key)
+            if meta_raw is not None:
+                raw = meta_raw
+            else:
+                parsed = _parse_zarr_chunk_key(key, self._inner._all_known_grids)
+                if parsed is None:
+                    return None
+                var_name, coords = parsed
+                if var_name in self._inner._coord_grid_shapes:
+                    coord_raw = self._inner._meta_bytes.get(_chunk_v2_key(var_name, coords))
+                    if coord_raw is None:
+                        return None
+                    raw = coord_raw
+                else:
+                    dot_key = _chunk_dot_key(coords)
+                    if self._inner.get_chunk_ref(var_name, dot_key) is None and (
+                        not self._inner._decode_chunks
+                        or dot_key not in self._inner.missing_chunks.get(var_name, ())
+                    ):
+                        return None
+                    sem = self._get_semaphore()
+                    async with sem:
+                        try:
+                            raw = await asyncio.to_thread(self._inner.__getitem__, key)
+                        except KeyError:
+                            return None
             raw = self._slice_byte_range(raw, byte_range)
             buf_cls = getattr(prototype, "buffer", prototype)
             if hasattr(buf_cls, "from_bytes"):
@@ -5913,10 +6000,14 @@ def _wrap_zarr_v3_store(manifest_store: GribManifestStore) -> Any:
             return buf_cls.from_buffer(raw)
 
         async def get_partial_values(self, prototype: Any, key_ranges: Any) -> list[Any]:
-            out: list[Any] = []
-            for key, byte_range in key_ranges:
-                out.append(await self.get(key, prototype, byte_range=byte_range))
-            return out
+            items = list(key_ranges)
+            if not items:
+                return []
+            return list(
+                await asyncio.gather(
+                    *(self.get(key, prototype, byte_range=byte_range) for key, byte_range in items)
+                )
+            )
 
         async def exists(self, key: str) -> bool:
             if self._is_v2_meta_key(key):
@@ -5965,7 +6056,7 @@ def _wrap_zarr_v3_store(manifest_store: GribManifestStore) -> Any:
                     seen.add(head)
                     yield head
 
-    return _ZarrV3ManifestAdapter(manifest_store)
+    return _ZarrV3ManifestAdapter(manifest_store, concurrency=eff_max_concurrency)
 
 
 def _var_name_from_meta(meta: Mapping[str, Any]) -> str:
@@ -5987,6 +6078,7 @@ def _build_manifest_from_local_files(
     decode_chunks: bool,
     prefer_local: bool,
     definitions_path: list[str] | None,
+    max_concurrency: int | None = None,
 ) -> GribManifestStore:
     matcher = _compile_entry_matcher(filter_by_keys) if filter_by_keys else None
 
@@ -6059,6 +6151,7 @@ def _build_manifest_from_local_files(
         decode_chunks=decode_chunks,
         prefer_local=prefer_local,
         definitions_path=definitions_path,
+        max_concurrency=max_concurrency,
     )
 
 
@@ -6072,6 +6165,7 @@ def _assemble_manifest_from_records(
     decode_chunks: bool,
     prefer_local: bool,
     definitions_path: list[str] | None,
+    max_concurrency: int | None = None,
 ) -> GribManifestStore:
     """Assemble a ``GribManifestStore`` from pre-resolved message records without file I/O."""
     from . import hypercube
@@ -6573,6 +6667,7 @@ def _assemble_manifest_from_records(
         decode_chunks=decode_chunks,
         prefer_local=prefer_local,
         definitions_path=definitions_path,
+        max_concurrency=max_concurrency,
     )
 
 
@@ -6657,6 +6752,7 @@ def _build_manifest_from_virtual_refs(
     allow_env_proxy: bool,
     prefer_local: bool,
     definitions_path: list[str] | None,
+    max_concurrency: int | None = None,
 ) -> GribManifestStore:
     doc = json.loads(vrefs_json)
     if not isinstance(doc, Mapping) or "refs" not in doc or not isinstance(doc["refs"], Mapping):
@@ -6811,6 +6907,7 @@ def _build_manifest_from_virtual_refs(
         allow_env_proxy=allow_env_proxy,
         prefer_local=prefer_local,
         definitions_path=definitions_path,
+        max_concurrency=max_concurrency,
     )
 
 
@@ -6834,6 +6931,7 @@ def to_zarr_manifest_store(
     prefer_local: bool = False,
     definitions_path: Sequence[str | os.PathLike[str]] | None = None,
     decode_chunks: bool = True,
+    max_concurrency: int | None = None,
 ) -> Any:
     """Build a Zarr v3 ``GribManifestStore`` (or optional ``virtualizarr``/``zarr`` store) from GRIB sources.
 
@@ -6906,6 +7004,7 @@ def to_zarr_manifest_store(
             allow_env_proxy=allow_env_proxy,
             prefer_local=prefer_local,
             definitions_path=defs_list,
+            max_concurrency=max_concurrency,
         )
     elif local_paths is not None:
         store = _build_manifest_from_local_files(
@@ -6919,12 +7018,13 @@ def to_zarr_manifest_store(
             decode_chunks=decode_chunks,
             prefer_local=prefer_local,
             definitions_path=defs_list,
+            max_concurrency=max_concurrency,
         )
 
     if backend == "virtualizarr":
         return store.to_virtualizarr()
     if backend == "zarr":
-        return store.as_zarr_store()
+        return store.as_zarr_store(max_concurrency=max_concurrency)
     return store
 
 
