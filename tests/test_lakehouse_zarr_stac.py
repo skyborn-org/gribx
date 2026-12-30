@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
+import http.server
 import json
 import os
+import socketserver
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -806,3 +812,332 @@ def test_to_zarr_manifest_store_wave_spectra_multi_bin(tmp_path: Path) -> None:
                     )
         finally:
             ds.close()
+
+
+def _start_range_http_server(
+    payload: bytes,
+    *,
+    delay_s: float = 0.0,
+) -> tuple[socketserver.TCPServer, str, dict[str, int]]:
+    stats = {"in_flight": 0, "peak": 0, "requests": 0}
+    stats_lock = threading.Lock()
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            with stats_lock:
+                stats["in_flight"] += 1
+                stats["requests"] += 1
+                if stats["in_flight"] > stats["peak"]:
+                    stats["peak"] = stats["in_flight"]
+            try:
+                if delay_s > 0.0:
+                    time.sleep(delay_s)
+                rng = self.headers.get("Range")
+                if rng and rng.startswith("bytes="):
+                    s_str, e_str = rng[6:].split("-", 1)
+                    start = int(s_str)
+                    end = int(e_str) if e_str else len(payload) - 1
+                    chunk = payload[start : end + 1]
+                    self.send_response(206)
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{len(payload)}")
+                    self.send_header("Content-Length", str(len(chunk)))
+                    self.end_headers()
+                    self.wfile.write(chunk)
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+            finally:
+                with stats_lock:
+                    stats["in_flight"] -= 1
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    class _ThreadedServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+    srv = _ThreadedServer(("127.0.0.1", 0), _Handler)
+    port = srv.server_address[1]
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    return srv, f"http://127.0.0.1:{port}/forecast.grib2", stats
+
+
+def test_zarr_v3_manifest_adapter_equivalence_local_http_missing_and_byte_ranges(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    zarr_mod = pytest.importorskip("zarr")
+    if int(zarr_mod.__version__.split(".", 1)[0]) < 3:
+        pytest.skip("requires Zarr v3")
+    pytest.importorskip("xarray")
+    from zarr.core.buffer import default_buffer_prototype
+
+    # 1. Local multi-chunk manifest with a missing NaN chunk.
+    runs = tmp_path / "local_runs"
+    runs.mkdir()
+    f1 = runs / "day1.grib2"
+    f2 = runs / "day2.grib2"
+    m00 = _encode_msg(_make_field_f64(260.0, with_nan=True), short_name="t", date=20240601, step=0)
+    m01 = _encode_msg(_make_field_f64(265.0, with_nan=True), short_name="t", date=20240601, step=6)
+    m10 = _encode_msg(_make_field_f64(270.0, with_nan=True), short_name="t", date=20240602, step=0)
+    f1.write_bytes(m00 + m01)
+    f2.write_bytes(m10)
+
+    local_store = gribx.to_zarr_manifest_store(str(runs / "*.grib2"), dtype="float64")
+    adapter = local_store.as_zarr_store()
+    proto = default_buffer_prototype()
+
+    # Metadata & inline coordinate keys resolve synchronously without calling asyncio.to_thread.
+    orig_to_thread = asyncio.to_thread
+
+    async def _forbid_to_thread(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("metadata key must not offload to worker thread")
+
+    monkeypatch.setattr(asyncio, "to_thread", _forbid_to_thread)
+
+    async def _check_meta_sync() -> None:
+        root_buf = await adapter.get("zarr.json", proto)
+        arr_buf = await adapter.get("t/zarr.json", proto)
+        coord_buf = await adapter.get("latitude/c/0", proto)
+        v2_buf = await adapter.get(".zgroup", proto)
+        v2_arr_buf = await adapter.get("t/.zarray", proto)
+        assert root_buf is not None and root_buf.to_bytes() == local_store["zarr.json"]
+        assert arr_buf is not None and arr_buf.to_bytes() == local_store["t/zarr.json"]
+        assert coord_buf is not None and coord_buf.to_bytes() == local_store["latitude/c/0"]
+        assert v2_buf is None
+        assert v2_arr_buf is None
+
+    asyncio.run(_check_meta_sync())
+    monkeypatch.setattr(asyncio, "to_thread", orig_to_thread)
+
+    # Direct get_partial_values parity (chunks, missing NaN chunk, unknown key, byte-range slices, generator input).
+    sync_00 = local_store["t/c/0/0/0/0"]
+    sync_01 = local_store["t/c/0/1/0/0"]
+    sync_10 = local_store["t/c/1/0/0/0"]
+    sync_11_nan = local_store["t/c/1/1/0/0"]
+
+    async def _check_partial_and_guards() -> None:
+        assert await adapter.get_partial_values(proto, []) == []
+        req_specs = (
+            ("t/c/0/0/0/0", None),
+            ("t/c/0/1/0/0", (8, 32)),
+            ("t/c/1/0/0/0", SimpleNamespace(start=0, end=16)),
+            ("t/c/1/0/0/0", SimpleNamespace(offset=16)),
+            ("t/c/1/0/0/0", SimpleNamespace(suffix=24)),
+            ("t/c/1/1/0/0", None),
+            ("t/c/9/9/0/0", None),
+            ("t/.zattrs", None),
+        )
+        # Pass generator to verify get_partial_values materializes iterables safely.
+        results = await adapter.get_partial_values(proto, (item for item in req_specs))
+        assert len(results) == len(req_specs)
+        assert results[0].to_bytes() == sync_00
+        assert results[1].to_bytes() == sync_01[8:32]
+        assert results[2].to_bytes() == sync_10[0:16]
+        assert results[3].to_bytes() == sync_10[16:]
+        assert results[4].to_bytes() == sync_10[-24:]
+        assert results[5].to_bytes() == sync_11_nan
+        assert results[6] is None
+        assert results[7] is None
+
+        with pytest.raises(PermissionError):
+            await adapter.set("t/c/0/0/0/0", results[0])
+        with pytest.raises(PermissionError):
+            await adapter.delete("t/c/0/0/0/0")
+
+    asyncio.run(_check_partial_and_guards())
+
+    # open_zarr() and to_xarray() parity against synchronous decode_chunk.
+    grp = local_store.open_zarr()
+    t_zarr = grp["t"][:]
+    ds = local_store.to_xarray()
+    try:
+        t_xr = ds["t"].values
+    finally:
+        ds.close()
+    for ci, cj in ((0, 0), (0, 1), (1, 0), (1, 1)):
+        expected = local_store.decode_chunk("t", f"{ci}.{cj}.0.0")[0, 0]
+        np.testing.assert_allclose(t_zarr[ci, cj], expected, rtol=0.0, atol=0.0, equal_nan=True)
+        np.testing.assert_allclose(t_xr[ci, cj], expected, rtol=0.0, atol=0.0, equal_nan=True)
+
+    # 2. Remote HTTP URL parity over a real threaded HTTP server.
+    payload = m00 + m01 + m10
+    spans = [(0, len(m00)), (len(m00), len(m01)), (len(m00) + len(m01), len(m10))]
+    srv, url, stats = _start_range_http_server(payload)
+    try:
+        vjson = gribx.to_virtual_references(
+            [
+                {"var_name": "t", "chunk_key": f"{i}.0.0", "url": url, "offset": off, "length": ln}
+                for i, (off, ln) in enumerate(spans)
+            ],
+            specs=[
+                {
+                    "name": "t",
+                    "shape": [3, 5, 8],
+                    "chunks": [1, 5, 8],
+                    "dtype": "<f8",
+                    "dims": ["step", "latitude", "longitude"],
+                    "codec_id": "gribx.grib2",
+                }
+            ],
+        )
+        remote_store = gribx.to_zarr_manifest_store(vjson)
+        remote_adapter = remote_store.as_zarr_store()
+
+        async def _check_remote_partial() -> list[Any]:
+            return await remote_adapter.get_partial_values(
+                proto,
+                [(f"t/c/{i}/0/0", None) for i in range(3)],
+            )
+
+        remote_bufs = asyncio.run(_check_remote_partial())
+        for i in range(3):
+            assert remote_bufs[i].to_bytes() == remote_store[f"t/c/{i}/0/0"]
+
+        remote_grp = remote_store.open_zarr()
+        remote_ds = remote_store.to_xarray()
+        try:
+            for i in range(3):
+                expected = remote_store.decode_chunk("t", f"{i}.0.0")[0]
+                np.testing.assert_allclose(remote_grp["t"][i], expected, rtol=0.0, atol=0.0, equal_nan=True)
+                np.testing.assert_allclose(
+                    remote_ds["t"].values[i], expected, rtol=0.0, atol=0.0, equal_nan=True
+                )
+        finally:
+            remote_ds.close()
+        assert stats["requests"] >= 3
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_zarr_v3_manifest_adapter_async_concurrency_nonblocking_and_multi_loop() -> None:
+    zarr_mod = pytest.importorskip("zarr")
+    if int(zarr_mod.__version__.split(".", 1)[0]) < 3:
+        pytest.skip("requires Zarr v3")
+    from zarr.core.buffer import default_buffer_prototype
+
+    num_chunks = 8
+    delay_s = 0.04
+    msgs: list[bytes] = []
+    spans: list[tuple[int, int]] = []
+    offset = 0
+    for i in range(num_chunks):
+        msg = _encode_msg(_make_field_f64(260.0 + i), short_name="t", date=20240801, step=i * 6)
+        msgs.append(msg)
+        spans.append((offset, len(msg)))
+        offset += len(msg)
+    blob = b"".join(msgs)
+
+    url = "https://example.invalid/async_chunks.grib2"
+    vjson = gribx.to_virtual_references(
+        [
+            {"var_name": "t", "chunk_key": f"{i}.0.0", "url": url, "offset": off, "length": ln}
+            for i, (off, ln) in enumerate(spans)
+        ],
+        specs=[
+            {
+                "name": "t",
+                "shape": [num_chunks, 5, 8],
+                "chunks": [1, 5, 8],
+                "dtype": "<f8",
+                "dims": ["step", "latitude", "longitude"],
+                "codec_id": "gribx.grib2",
+            }
+        ],
+    )
+
+    state_lock = threading.Lock()
+    state = {"in_flight": 0, "peak": 0}
+
+    def latency_fetcher(_url: str, byte_range: tuple[int, int] | None = None) -> bytes:
+        assert byte_range is not None
+        with state_lock:
+            state["in_flight"] += 1
+            if state["in_flight"] > state["peak"]:
+                state["peak"] = state["in_flight"]
+        try:
+            time.sleep(delay_s)
+            start, end = byte_range
+            return blob[start : end + 1]
+        finally:
+            with state_lock:
+                state["in_flight"] -= 1
+
+    # 1. Explicit max_concurrency=8 overlaps fetches and keeps the event loop responsive.
+    store = gribx.to_zarr_manifest_store(vjson, fetcher=latency_fetcher, max_concurrency=8)
+    adapter = store.as_zarr_store()
+    proto = default_buffer_prototype()
+    key_ranges = [(f"t/c/{i}/0/0", None) for i in range(num_chunks)]
+    expected_bytes = [
+        gribx.GribIndex.from_bytes(msgs[i])
+        .decode_one(0, dtype="float64", apply_alternative_row_scan=True)
+        .astype(np.float64)
+        .tobytes(order="C")
+        for i in range(num_chunks)
+    ]
+
+    async def _run_with_heartbeat(
+        target_adapter: Any, keys: list[tuple[str, None]]
+    ) -> tuple[list[Any], float, int]:
+        stop = asyncio.Event()
+        ticks = 0
+
+        async def _heartbeat() -> None:
+            nonlocal ticks
+            while not stop.is_set():
+                await asyncio.sleep(0.005)
+                ticks += 1
+
+        hb = asyncio.create_task(_heartbeat())
+        await asyncio.sleep(0)
+        t0 = time.perf_counter()
+        out = await target_adapter.get_partial_values(proto, keys)
+        elapsed = time.perf_counter() - t0
+        stop.set()
+        await hb
+        return out, elapsed, ticks
+
+    state["in_flight"] = 0
+    state["peak"] = 0
+    out_loop1, elapsed_s, ticks = asyncio.run(_run_with_heartbeat(adapter, key_ranges))
+    assert [buf.to_bytes() for buf in out_loop1] == expected_bytes
+    assert ticks >= 3, f"event loop stalled during chunk reads (heartbeat ticks={ticks})"
+    assert state["peak"] > 1, f"expected concurrent chunk fetches, observed peak={state['peak']}"
+    assert elapsed_s < num_chunks * delay_s * 0.75, (
+        f"expected concurrent execution well below sequential {num_chunks * delay_s:.3f}s, got {elapsed_s:.3f}s"
+    )
+
+    # 2. Reuse the exact same adapter across a second, distinct asyncio event loop.
+    out_loop2, _, ticks_loop2 = asyncio.run(_run_with_heartbeat(adapter, key_ranges[:4]))
+    assert [buf.to_bytes() for buf in out_loop2] == expected_bytes[:4]
+    assert ticks_loop2 >= 2
+
+    # 3. Custom fetcher with default max_concurrency=None safely caps concurrency to 1
+    #    while still offloading off the event loop so heartbeat ticks.
+    safe_store = gribx.to_zarr_manifest_store(vjson, fetcher=latency_fetcher)
+    safe_adapter = safe_store.as_zarr_store()
+    state["in_flight"] = 0
+    state["peak"] = 0
+    out_safe, _, ticks_safe = asyncio.run(_run_with_heartbeat(safe_adapter, key_ranges[:3]))
+    assert [buf.to_bytes() for buf in out_safe] == expected_bytes[:3]
+    assert state["peak"] == 1
+    assert ticks_safe >= 3
+
+    # 4. Explicit concurrency cap (e.g. max_concurrency=3) is strictly respected.
+    capped_adapter = safe_store.as_zarr_store(max_concurrency=3)
+    state["in_flight"] = 0
+    state["peak"] = 0
+    out_capped, _, _ = asyncio.run(_run_with_heartbeat(capped_adapter, key_ranges))
+    assert [buf.to_bytes() for buf in out_capped] == expected_bytes
+    assert 1 < state["peak"] <= 3
+
+    # 5. Invalid max_concurrency values are rejected cleanly.
+    with pytest.raises(ValueError, match="max_concurrency"):
+        safe_store.as_zarr_store(max_concurrency=0)
+    with pytest.raises(TypeError, match="max_concurrency"):
+        safe_store.as_zarr_store(max_concurrency=True)

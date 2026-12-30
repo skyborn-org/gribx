@@ -1920,6 +1920,7 @@ class GribCatalog:
         decode_chunks: bool = True,
         prefer_local: bool = False,
         definitions_path: Sequence[str | os.PathLike[str]] | None = None,
+        max_concurrency: int | None = None,
         **filters: Any,
     ) -> Any:
         """Build a virtual Zarr v3 ``GribManifestStore`` directly from SQLite metadata with zero GRIB file I/O."""
@@ -2012,11 +2013,12 @@ class GribCatalog:
             decode_chunks=decode_chunks,
             prefer_local=prefer_local,
             definitions_path=defs_list,
+            max_concurrency=max_concurrency,
         )
         if backend == "virtualizarr":
             return store.to_virtualizarr()
         if backend == "zarr":
-            return store.as_zarr_store()
+            return store.as_zarr_store(max_concurrency=max_concurrency)
         return store
 
     def decode_ranges(
