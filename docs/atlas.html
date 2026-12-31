@@ -1775,6 +1775,10 @@
         <span data-i18n="nav.home">← DOCS</span>
       </a>
 
+      <a class="github-cta github-cta--muted hud-label" href="reference/">
+        <span data-i18n="nav.reference">REFERENCE</span>
+      </a>
+
       <a class="github-cta hud-label" href="https://github.com/skyborn-org/gribx" target="_blank" rel="noopener noreferrer">
         <span>GITHUB</span>
         <span aria-hidden="true">↗</span>
@@ -1888,6 +1892,7 @@
         'btn.wishlist': '待建 Issue 清单',
         'btn.fit': '全局 Fit',
         'nav.home': '← 返回主页',
+        'nav.reference': '参考文档',
         'map.hint': '滚轮缩放 · 拖拽平移 · 点击模块查看原理与上下游通路 · 双击画布自适应全局',
         'minimap.title': '全局缩略图',
         'wish.eyebrow': 'SKYBORN-ORG/GRIBX · ISSUE 清单生成器',
@@ -1910,6 +1915,7 @@
         'insp.copied': '已复制',
         'insp.addWish': '＋ 加入待建 Issue 清单',
         'insp.removeWish': '✓ 已在清单中（点击移出）',
+        'insp.viewRef': '查阅 API / CLI 参考 →',
         'insp.viewRepo': '查看仓库源码 ↗',
         'insp.locateMap': '在地图上定位',
         'wish.empty': '尚未选择任何待探索模块。浏览迷宫地图或架构矩阵时，点击紫色「可探索」模块上的「＋」按钮即可加入清单，随后一键生成提示词提交 GitHub Issue。',
@@ -1972,6 +1978,7 @@
         'btn.wishlist': 'Issue Wishlist',
         'btn.fit': 'Fit All',
         'nav.home': '← DOCS',
+        'nav.reference': 'REFERENCE',
         'map.hint': 'Wheel to zoom · Drag to pan · Click any chamber to trace conduits & inspect · Double-click to fit',
         'minimap.title': 'OVERVIEW MAP',
         'wish.eyebrow': 'SKYBORN-ORG/GRIBX · ISSUE BUILDER',
@@ -1994,6 +2001,7 @@
         'insp.copied': 'COPIED',
         'insp.addWish': '+ Add to Issue Wishlist',
         'insp.removeWish': '✓ In Wishlist (Click to Remove)',
+        'insp.viewRef': 'API / CLI Reference →',
         'insp.viewRepo': 'Browse Repository ↗',
         'insp.locateMap': 'Locate on Map',
         'wish.empty': 'No explorable modules selected yet. Click the "+" button on any purple Explorable chamber to collect modules, then copy a ready-to-send prompt to file GitHub Issues.',
@@ -2080,7 +2088,7 @@
     var MODULES = [
       // ===================== Z0: Workspace Crates & Resource Planner =====================
       {
-        id: 'crate_gribx_defc', zone: 'z0', r: 0, c: 0, span: 1,
+        id: 'crate_gribx_defc', refUrl: 'reference/guides/architecture/', zone: 'z0', r: 0, c: 0, span: 1,
         status: 'implemented', origin: 'rust_crates',
         titleZh: 'gribx-defc 离线定义编译 Crate',
         titleEn: 'gribx-defc Definition Compiler Crate',
@@ -2096,7 +2104,7 @@
         keywords: 'gribx-defc crate compiler format parser EncodedRegistry def table'
       },
       {
-        id: 'crate_gribx_registry', zone: 'z0', r: 1, c: 0, span: 1,
+        id: 'crate_gribx_registry', refUrl: 'reference/guides/architecture/', zone: 'z0', r: 1, c: 0, span: 1,
         status: 'implemented', origin: 'rust_crates',
         titleZh: 'gribx-registry 内置 WMO 注册表 Crate',
         titleEn: 'gribx-registry Runtime Registry Crate',
@@ -2112,7 +2120,7 @@
         keywords: 'gribx-registry crate eccodes-defs.bin.zst WMO dispatch eval loader time'
       },
       {
-        id: 'crate_gribx_core', zone: 'z0', r: 2, c: 0, span: 1,
+        id: 'crate_gribx_core', refUrl: 'reference/guides/architecture/', zone: 'z0', r: 2, c: 0, span: 1,
         status: 'implemented', origin: 'rust_crates',
         titleZh: 'gribx-core 核心解码与引擎 Crate',
         titleEn: 'gribx-core Zero-Copy Core Engine Crate',
@@ -2128,7 +2136,7 @@
         keywords: 'gribx-core crate scanner decode encode grid catalog planner polytope'
       },
       {
-        id: 'crate_gribx_py', zone: 'z0', r: 3, c: 0, span: 1,
+        id: 'crate_gribx_py', refUrl: 'reference/api/native-rust-core/', zone: 'z0', r: 3, c: 0, span: 1,
         status: 'implemented', origin: 'rust_crates',
         titleZh: 'gribx-py PyO3 扩展 Crate (_gribx_rs)',
         titleEn: 'gribx-py PyO3 Extension Crate (_gribx_rs)',
@@ -2144,7 +2152,7 @@
         keywords: 'gribx-py crate PyO3 _gribx_rs GIL ffi arrow_ffi dlpack wheel <=3.5 MiB'
       },
       {
-        id: 'feat_resource_planner', zone: 'z0', r: 4, c: 0, span: 1,
+        id: 'feat_resource_planner', refUrl: 'reference/api/planner/', zone: 'z0', r: 4, c: 0, span: 1,
         status: 'implemented', origin: 'rust_crates',
         titleZh: '动态资源规划器与预算策略 (FullPos 互通)',
         titleEn: 'Dynamic Resource Planner & Budget Policy',
@@ -2162,7 +2170,7 @@
 
       // ===================== Z7: Bit-Exact Parity & Strict Validation =====================
       {
-        id: 'feat_parity_suite', zone: 'z7', r: 0, c: 0, span: 1,
+        id: 'feat_parity_suite', refUrl: 'reference/guides/architecture/', zone: 'z7', r: 0, c: 0, span: 1,
         status: 'implemented', origin: 'python_cli',
         titleZh: 'WMO 比特级验真 (max_abs = 0.0)',
         titleEn: 'Bit-Exact WMO Parity (max_abs = 0.0)',
@@ -2178,7 +2186,7 @@
         keywords: 'parity max_abs 0.0 ecCodes 38.3x speedup benchmark'
       },
       {
-        id: 'feat_check_validate', zone: 'z7', r: 1, c: 0, span: 1,
+        id: 'feat_check_validate', refUrl: 'reference/api/filter/', zone: 'z7', r: 1, c: 0, span: 1,
         status: 'implemented', origin: 'codecs_io',
         titleZh: '纯 Rust 结构与 Section 7 严格校验',
         titleEn: 'Structural & Strict Section 7 Validation',
@@ -2196,7 +2204,7 @@
 
       // ===================== Z1: GRIB1/GRIB2 Tables, PDTs & Projections =====================
       {
-        id: 'feat_header_scanner', zone: 'z1', r: 0, c: 0, span: 1,
+        id: 'feat_header_scanner', refUrl: 'reference/api/info/', zone: 'z1', r: 0, c: 0, span: 1,
         status: 'implemented', origin: 'templates_tables',
         titleZh: '零 .idx 内存扫描与 Linux MADV_WILLNEED',
         titleEn: 'Zero-.idx Scanner & Linux MADV_WILLNEED',
@@ -2212,7 +2220,7 @@
         keywords: 'header scanner zero idx MADV_WILLNEED mmap 73-key metadata submessage'
       },
       {
-        id: 'feat_mars_sec2', zone: 'z1', r: 0, c: 1, span: 1,
+        id: 'feat_mars_sec2', refUrl: 'reference/api/info/', zone: 'z1', r: 0, c: 1, span: 1,
         status: 'implemented', origin: 'templates_tables',
         titleZh: 'WMO / MARS 参数表与 Section 2 本地段',
         titleEn: 'WMO / MARS Tables & Section 2 Local-Use',
@@ -2228,7 +2236,7 @@
         keywords: 'MARS Section 2 local_sec2 definitions_path WMO tables expver stream'
       },
       {
-        id: 'feat_pdts', zone: 'z1', r: 1, c: 0, span: 1,
+        id: 'feat_pdts', refUrl: 'reference/api/info/', zone: 'z1', r: 1, c: 0, span: 1,
         status: 'implemented', origin: 'templates_tables',
         titleZh: 'Section 4 产品定义模板 (PDT 4.0–4.91, 4.99–4.104 & 4.208–4.212)',
         titleEn: 'Section 4 Product Definition Templates (4.0–4.91, 4.99–4.104 & 4.208–4.212)',
@@ -2244,7 +2252,7 @@
         keywords: 'PDT 4.0 4.51 4.91 4.99 4.208 Section 4 ensemble satellite aerosol chemical quantile'
       },
       {
-        id: 'feat_grid_ll_gg', zone: 'z1', r: 1, c: 1, span: 1,
+        id: 'feat_grid_ll_gg', refUrl: 'reference/api/info/', zone: 'z1', r: 1, c: 1, span: 1,
         status: 'implemented', origin: 'templates_tables',
         titleZh: '经纬度、高斯网格与旋转/拉伸网格',
         titleEn: 'Lat/Lon, Gaussian (pl) & Rotated/Stretched Grids',
@@ -2260,7 +2268,7 @@
         keywords: 'regular_ll reduced_ll regular_gg reduced_gg octahedral pl rotated stretched 3.1 3.41'
       },
       {
-        id: 'feat_grid_proj', zone: 'z1', r: 2, c: 0, span: 1,
+        id: 'feat_grid_proj', refUrl: 'reference/api/cf-crs/', zone: 'z1', r: 2, c: 0, span: 1,
         status: 'implemented', origin: 'templates_tables',
         titleZh: '圆锥、圆柱与卫星视角投影 (3.10–3.140)',
         titleEn: 'Conic, Cylindrical & Space View Projections',
@@ -2276,7 +2284,7 @@
         keywords: 'Lambert 3.30 Albers 3.31 LAEA 3.140 Mercator 3.10 Transverse 3.12 Polar 3.20 Space View 3.90'
       },
       {
-        id: 'feat_grid_unstruct', zone: 'z1', r: 2, c: 1, span: 1,
+        id: 'feat_grid_unstruct', refUrl: 'reference/api/info/', zone: 'z1', r: 2, c: 1, span: 1,
         status: 'implemented', origin: 'templates_tables',
         titleZh: 'HEALPix · 二十面体 · 雷达 · Bi-Fourier LAM',
         titleEn: 'HEALPix, Icosahedral, Radar & Bi-Fourier LAM',
@@ -2292,7 +2300,7 @@
         keywords: 'HEALPix 3.150 icosahedral 3.100 ICON 3.101 radar 3.120 Bi-Fourier 3.61 Hovmoller 3.1000 SH 3.50'
       },
       {
-        id: 'feat_vertical_spec', zone: 'z1', r: 3, c: 0, span: 1,
+        id: 'feat_vertical_spec', refUrl: 'reference/api/info/', zone: 'z1', r: 3, c: 0, span: 1,
         status: 'implemented', origin: 'templates_tables',
         titleZh: '轻量网格与垂直坐标探测 (零 NumPy 导入)',
         titleEn: 'Lightweight grid_spec() & vertical_coords()',
@@ -2326,7 +2334,7 @@
 
       // ===================== Z2: Pure-Rust GRIB1 & GRIB2 Data Codecs =====================
       {
-        id: 'codec_simple_ieee', zone: 'z2', r: 0, c: 0, span: 1,
+        id: 'codec_simple_ieee', refUrl: 'reference/api/compact/', zone: 'z2', r: 0, c: 0, span: 1,
         status: 'implemented', origin: 'codecs_io',
         titleZh: 'Simple (5.0) · Matrix (5.1) · IEEE (5.4)',
         titleEn: 'Simple (5.0), Matrix (5.1) & IEEE (5.4) Codecs',
@@ -2342,7 +2350,7 @@
         keywords: '5.0 Simple 5.1 Matrix 5.4 IEEE 64-bit packing'
       },
       {
-        id: 'codec_complex_spd', zone: 'z2', r: 0, c: 1, span: 1,
+        id: 'codec_complex_spd', refUrl: 'reference/api/compact/', zone: 'z2', r: 0, c: 1, span: 1,
         status: 'implemented', origin: 'codecs_io',
         titleZh: 'Complex & 空间差分打包 (5.2 / 5.3)',
         titleEn: 'Complex & Spatial Differencing (5.2 / 5.3)',
@@ -2358,7 +2366,7 @@
         keywords: '5.2 5.3 complex spatial differencing SPD grid_complex_spatial_differencing'
       },
       {
-        id: 'codec_j2k_png', zone: 'z2', r: 1, c: 0, span: 1,
+        id: 'codec_j2k_png', refUrl: 'reference/api/compact/', zone: 'z2', r: 1, c: 0, span: 1,
         status: 'implemented', origin: 'codecs_io',
         titleZh: 'JPEG2000 (5.40 / 40000) & PNG (5.41)',
         titleEn: 'JPEG2000 (5.40 / 40000) & PNG (5.41)',
@@ -2374,7 +2382,7 @@
         keywords: '5.40 5.41 40000 40010 JPEG2000 PNG hayro-jpeg2000 OpenJPEG lossless lossy'
       },
       {
-        id: 'codec_ccsds', zone: 'z2', r: 1, c: 1, span: 1,
+        id: 'codec_ccsds', refUrl: 'reference/api/compact/', zone: 'z2', r: 1, c: 1, span: 1,
         status: 'implemented', origin: 'codecs_io',
         titleZh: 'CCSDS / AEC 自适应熵编码 (5.42)',
         titleEn: 'CCSDS / AEC Adaptive Entropy (5.42)',
@@ -2390,7 +2398,7 @@
         keywords: '5.42 CCSDS AEC libaec grid_ccsds CcsdsRsiIndex RSI'
       },
       {
-        id: 'codec_spectral', zone: 'z2', r: 2, c: 0, span: 1,
+        id: 'codec_spectral', refUrl: 'reference/api/compact/', zone: 'z2', r: 2, c: 0, span: 1,
         status: 'implemented', origin: 'codecs_io',
         titleZh: '球谐谱 (5.50/5.51/5.50000) & Bi-Fourier (5.53)',
         titleEn: 'Spectral (5.50/5.51/5.50000) & Bi-Fourier (5.53)',
@@ -2406,7 +2414,7 @@
         keywords: '5.50 5.51 5.53 5.50000 spectral_ieee Bi-Fourier ALADIN AROME spherical harmonics'
       },
       {
-        id: 'codec_log_rle', zone: 'z2', r: 2, c: 1, span: 1,
+        id: 'codec_log_rle', refUrl: 'reference/api/compact/', zone: 'z2', r: 2, c: 1, span: 1,
         status: 'implemented', origin: 'codecs_io',
         titleZh: '对数 (5.61) · 游程 RLE (5.200) · 遗留二阶模板',
         titleEn: 'Log (5.61), RLE (5.200) & Legacy Templates',
@@ -2422,7 +2430,7 @@
         keywords: '5.61 log_simple 5.200 RLE run_length 5.50001 5.50002 legacy'
       },
       {
-        id: 'codec_grib1', zone: 'z2', r: 3, c: 0, span: 1,
+        id: 'codec_grib1', refUrl: 'reference/api/compact/', zone: 'z2', r: 3, c: 0, span: 1,
         status: 'implemented', origin: 'codecs_io',
         titleZh: 'GRIB1 完整双向编解码器',
         titleEn: 'GRIB1 Full Read & Write Codecs',
@@ -2438,7 +2446,7 @@
         keywords: 'GRIB1 edition=1 grid_ieee grid_second_order IBM float ldn 17 23'
       },
       {
-        id: 'codec_compact_bitmap', zone: 'z2', r: 3, c: 1, span: 1,
+        id: 'codec_compact_bitmap', refUrl: 'reference/api/compact/', zone: 'z2', r: 3, c: 1, span: 1,
         status: 'implemented', origin: 'codecs_io',
         titleZh: '紧凑位图解码 (decode_compact / MaskedArray)',
         titleEn: 'Compact Bitmap & MaskedArray Decode',
@@ -2454,7 +2462,7 @@
         keywords: 'decode_compact decode_masked MaskedArray bitmap Section 6'
       },
       {
-        id: 'feat_submessage_bundle', zone: 'z2', r: 4, c: 0, span: 1,
+        id: 'feat_submessage_bundle', refUrl: 'reference/api/writer/', zone: 'z2', r: 4, c: 0, span: 1,
         status: 'implemented', origin: 'codecs_io',
         titleZh: 'GRIB2 多子报文打包 (bundle_submessages)',
         titleEn: 'GRIB2 Submessage Bundling',
@@ -2488,7 +2496,7 @@
 
       // ===================== Z3: GribJump, GribWriter, GribCatalog & Containers =====================
       {
-        id: 'feat_gribjump', zone: 'z3', r: 0, c: 0, span: 1,
+        id: 'feat_gribjump', refUrl: 'reference/api/polytope/', zone: 'z3', r: 0, c: 0, span: 1,
         status: 'implemented', origin: 'codecs_io',
         titleZh: 'GribJump & JumpPlan 局部区域跳转解码',
         titleEn: 'GribJump & JumpPlan Partial-Range Slicing',
@@ -2504,7 +2512,7 @@
         keywords: 'GribJump JumpPlan JumpInfo JumpStats partial decode range slicing'
       },
       {
-        id: 'feat_remote_range', zone: 'z3', r: 0, c: 1, span: 1,
+        id: 'feat_remote_range', refUrl: 'reference/api/remote/', zone: 'z3', r: 0, c: 1, span: 1,
         status: 'implemented', origin: 'codecs_io',
         titleZh: 'ByteRangeSource 与云端选择性拉取',
         titleEn: 'ByteRangeSource & Selective Cloud Downloads',
@@ -2520,7 +2528,7 @@
         keywords: 'ByteRangeSource open_remote_with_stats download_remote_grib probe_remote_index HTTP Range'
       },
       {
-        id: 'feat_gribwriter', zone: 'z3', r: 1, c: 0, span: 1,
+        id: 'feat_gribwriter', refUrl: 'reference/api/writer/', zone: 'z3', r: 1, c: 0, span: 1,
         status: 'implemented', origin: 'codecs_io',
         titleZh: '流式 GribWriter (原子写出与追加)',
         titleEn: 'Streaming GribWriter (Atomic & Append)',
@@ -2536,7 +2544,7 @@
         keywords: 'GribWriter write write_batch write_array streaming atomic append estimate_buffer_bytes'
       },
       {
-        id: 'feat_template_clone', zone: 'z3', r: 1, c: 1, span: 1,
+        id: 'feat_template_clone', refUrl: 'reference/api/writer/', zone: 'z3', r: 1, c: 1, span: 1,
         status: 'implemented', origin: 'codecs_io',
         titleZh: '多报文模板克隆与 to_grib',
         titleEn: 'Multi-Message Template Cloning & to_grib',
@@ -2552,7 +2560,7 @@
         keywords: 'template cloning to_grib grib_keys key_overrides multi-message'
       },
       {
-        id: 'feat_gribcatalog', zone: 'z3', r: 2, c: 0, span: 1,
+        id: 'feat_gribcatalog', refUrl: 'reference/api/catalog/', zone: 'z3', r: 2, c: 0, span: 1,
         status: 'implemented', origin: 'codecs_io',
         titleZh: 'GribCatalog SQLite 持久化索引目录',
         titleEn: 'GribCatalog SQLite Persistent Directory',
@@ -2568,7 +2576,7 @@
         keywords: 'GribCatalog SQLite build update query open_dataset SQL pushdown'
       },
       {
-        id: 'feat_archives', zone: 'z3', r: 2, c: 1, span: 1,
+        id: 'feat_archives', refUrl: 'reference/api/overview/', zone: 'z3', r: 2, c: 1, span: 1,
         status: 'implemented', origin: 'codecs_io',
         titleZh: '对称压缩容器 (.zip / .tar / .gz / .zst)',
         titleEn: 'Symmetric Containers (.zip / .tar / .gz / .zst)',
@@ -2584,7 +2592,7 @@
         keywords: 'archive zip tar gz zst gzip zstd ZIP64 USTAR PAX compression auto'
       },
       {
-        id: 'feat_filter_repack', zone: 'z3', r: 3, c: 0, span: 1,
+        id: 'feat_filter_repack', refUrl: 'reference/api/filter/', zone: 'z3', r: 3, c: 0, span: 1,
         status: 'implemented', origin: 'codecs_io',
         titleZh: 'filter_grib · repack_grib · MARS 规则过滤',
         titleEn: 'filter_grib, repack_grib & MARS Rules',
@@ -2600,7 +2608,7 @@
         keywords: 'filter_grib repack_grib inspect_grib rule_file KeyInterner MARS'
       },
       {
-        id: 'feat_host_lease', zone: 'z3', r: 3, c: 1, span: 1,
+        id: 'feat_host_lease', refUrl: 'reference/api/planner/', zone: 'z3', r: 3, c: 1, span: 1,
         status: 'implemented', origin: 'rust_crates',
         titleZh: 'HostLease 协同租约 · 自适应波前 · chunks="plan"',
         titleEn: 'HostLease, Wavefront Governor & chunks="plan"',
@@ -2616,7 +2624,7 @@
         keywords: 'HostLease acquire_host_lease adjust_io_wavefront plan_dataset_chunks chunks plan'
       },
       {
-        id: 'feat_progress_bar', zone: 'z3', r: 4, c: 0, span: 1,
+        id: 'feat_progress_bar', refUrl: 'reference/api/writer/', zone: 'z3', r: 4, c: 0, span: 1,
         status: 'implemented', origin: 'codecs_io',
         titleZh: '多进程安全纯 Rust 进度条 (GRIBX_PROGRESS)',
         titleEn: 'Multi-Process-Safe Pure-Rust Progress',
@@ -2632,7 +2640,7 @@
         keywords: 'progress GRIBX_PROGRESS ProgressReporter auto line off'
       },
       {
-        id: 'feat_virtual_refs', zone: 'z3', r: 5, c: 0, span: 1,
+        id: 'feat_virtual_refs', refUrl: 'reference/api/zarr-codec/', zone: 'z3', r: 5, c: 0, span: 1,
         status: 'implemented', origin: 'codecs_io',
         titleZh: '虚拟块引用生成 (Kerchunk / Virtual References)',
         titleEn: 'Virtual Chunk References (Kerchunk JSON)',
@@ -2682,7 +2690,7 @@
 
       // ===================== Z4: Polytope, Nearest, CF-1.8 CRS & Arrow =====================
       {
-        id: 'feat_polytope', zone: 'z4', r: 0, c: 0, span: 1,
+        id: 'feat_polytope', refUrl: 'reference/api/polytope/', zone: 'z4', r: 0, c: 0, span: 1,
         status: 'implemented', origin: 'spatial_bridges',
         titleZh: 'Polytope 多边形与 4D 轨迹提取',
         titleEn: 'Polytope Polygon & 4D Trajectory Extraction',
@@ -2698,7 +2706,7 @@
         keywords: 'Polytope extract_polygon extract_trajectory ExtractionIterator HEALPix reduced_gg 4D'
       },
       {
-        id: 'feat_nearest', zone: 'z4', r: 0, c: 1, span: 1,
+        id: 'feat_nearest', refUrl: 'reference/api/nearest/', zone: 'z4', r: 0, c: 1, span: 1,
         status: 'implemented', origin: 'spatial_bridges',
         titleZh: 'JumpPlan 加速 K-近邻站点提取 (含 LSM)',
         titleEn: 'JumpPlan-Accelerated nearest_points (+ LSM)',
@@ -2714,7 +2722,7 @@
         keywords: 'nearest_points nearest Haversine LSM land-sea mask JumpPlan'
       },
       {
-        id: 'feat_cf_crs', zone: 'z4', r: 1, c: 0, span: 1,
+        id: 'feat_cf_crs', refUrl: 'reference/api/cf-crs/', zone: 'z4', r: 1, c: 0, span: 1,
         status: 'implemented', origin: 'spatial_bridges',
         titleZh: '可选 CF-1.8 grid_mapping 与 WKT2 CRS',
         titleEn: 'Opt-In CF-1.8 grid_mapping & ISO 19162 WKT2',
@@ -2730,7 +2738,7 @@
         keywords: 'CF-1.8 cf_grid_mapping CRS WKT2 crs_wkt rioxarray projection'
       },
       {
-        id: 'feat_arrow_ffi', zone: 'z4', r: 1, c: 1, span: 1,
+        id: 'feat_arrow_ffi', refUrl: 'reference/api/compact/', zone: 'z4', r: 1, c: 1, span: 1,
         status: 'implemented', origin: 'spatial_bridges',
         titleZh: '零拷贝 Arrow C Data Interface',
         titleEn: 'Zero-Copy Arrow C Data Interface',
@@ -2746,7 +2754,7 @@
         keywords: 'Arrow FFI GribArrowArray __arrow_c_array__ decode_arrow zero-copy'
       },
       {
-        id: 'feat_gribindex', zone: 'z4', r: 2, c: 0, span: 1,
+        id: 'feat_gribindex', refUrl: 'reference/api/native-rust-core/', zone: 'z4', r: 2, c: 0, span: 1,
         status: 'implemented', origin: 'spatial_bridges',
         titleZh: 'GribIndex.from_chunks 与内存工作集估算',
         titleEn: 'GribIndex.from_chunks & Working-Set Estimator',
@@ -2780,7 +2788,7 @@
 
       // ===================== Z5: Python API, FieldList & xarray Backend =====================
       {
-        id: 'py_lazy_init', zone: 'z5', r: 0, c: 0, span: 1,
+        id: 'py_lazy_init', refUrl: 'reference/api/overview/', zone: 'z5', r: 0, c: 0, span: 1,
         status: 'implemented', origin: 'python_cli',
         titleZh: 'PEP 562 严格惰性导入与 PEP 561 存根',
         titleEn: 'PEP 562 Lazy Python API & PEP 561 Stubs',
@@ -2796,7 +2804,7 @@
         keywords: 'PEP 562 lazy import PEP 561 py.typed pyi stubs guardrails'
       },
       {
-        id: 'py_xarray_backend', zone: 'z5', r: 0, c: 1, span: 1,
+        id: 'py_xarray_backend', refUrl: 'reference/api/xarray-plugin/', zone: 'z5', r: 0, c: 1, span: 1,
         status: 'implemented', origin: 'python_cli',
         titleZh: 'xarray 原生后端与多网格自动拆分',
         titleEn: 'xarray Backend (open_dataset / open_datasets)',
@@ -2812,7 +2820,7 @@
         keywords: 'xarray BackendEntrypoint open_dataset open_datasets engine gribx multi-grid'
       },
       {
-        id: 'py_open_mfdataset', zone: 'z5', r: 1, c: 0, span: 1,
+        id: 'py_open_mfdataset', refUrl: 'reference/api/mfdataset/', zone: 'z5', r: 1, c: 0, span: 1,
         status: 'implemented', origin: 'python_cli',
         titleZh: '并行 open_mfdataset 与 Dask 对齐分块',
         titleEn: 'Parallel open_mfdataset & Dask preferred_chunks',
@@ -2828,7 +2836,7 @@
         keywords: 'open_mfdataset mfdataset Dask preferred_chunks pickle Distributed parallel'
       },
       {
-        id: 'py_fieldlist', zone: 'z5', r: 1, c: 1, span: 1,
+        id: 'py_fieldlist', refUrl: 'reference/api/fieldlist/', zone: 'z5', r: 1, c: 1, span: 1,
         status: 'implemented', origin: 'python_cli',
         titleZh: '惰性 FieldList 与 MARS sel() 谓词下推',
         titleEn: 'Lazy FieldList & MARS sel() Pushdown',
@@ -2844,7 +2852,7 @@
         keywords: 'FieldList Field open_fieldlist concat_fieldlists sel to_xarray'
       },
       {
-        id: 'py_hypercube', zone: 'z5', r: 2, c: 0, span: 1,
+        id: 'py_hypercube', refUrl: 'reference/api/hypercube/', zone: 'z5', r: 2, c: 0, span: 1,
         status: 'implemented', origin: 'python_cli',
         titleZh: 'Hypercube · open_file · open_fieldset',
         titleEn: 'Hypercube (open_file) & open_fieldset',
@@ -2860,7 +2868,7 @@
         keywords: 'hypercube open_file open_fieldset extract_points clear_index_cache'
       },
       {
-        id: 'py_cfgrib_compat', zone: 'z5', r: 2, c: 1, span: 1,
+        id: 'py_cfgrib_compat', refUrl: 'reference/api/fallback/', zone: 'z5', r: 2, c: 1, span: 1,
         status: 'implemented', origin: 'python_cli',
         titleZh: 'filter_by_keys & grib_keys 兼容透传',
         titleEn: 'filter_by_keys & grib_keys Compatibility',
@@ -2878,7 +2886,7 @@
 
       // ===================== Z6: 18 Pure-Rust CLI Subcommands =====================
       {
-        id: 'cli_inspect', zone: 'z6', r: 0, c: 0, span: 1,
+        id: 'cli_inspect', refUrl: 'reference/cli/info/', zone: 'z6', r: 0, c: 0, span: 1,
         status: 'implemented', origin: 'python_cli',
         titleZh: '检视与计数 CLI (info / ls / dump / count)',
         titleEn: 'Inspect CLI (info / ls / dump / count)',
@@ -2894,7 +2902,7 @@
         keywords: 'CLI info ls dump count grib_ls grib_dump grib_count'
       },
       {
-        id: 'cli_data_stats', zone: 'z6', r: 0, c: 1, span: 1,
+        id: 'cli_data_stats', refUrl: 'reference/cli/stats/', zone: 'z6', r: 0, c: 1, span: 1,
         status: 'implemented', origin: 'python_cli',
         titleZh: '取值、统计与近邻 CLI (get-data / stats / nearest)',
         titleEn: 'Data & Nearest CLI (get-data / stats / nearest)',
@@ -2910,7 +2918,7 @@
         keywords: 'CLI get-data stats nearest lsm skip-missing'
       },
       {
-        id: 'cli_transform', zone: 'z6', r: 1, c: 0, span: 1,
+        id: 'cli_transform', refUrl: 'reference/cli/filter/', zone: 'z6', r: 1, c: 0, span: 1,
         status: 'implemented', origin: 'python_cli',
         titleZh: '拷贝、过滤、改写与重打包 CLI (copy/filter/set/repack)',
         titleEn: 'Transform CLI (copy / filter / set / repack)',
@@ -2926,7 +2934,7 @@
         keywords: 'CLI copy filter set repack grib_copy grib_filter grib_set'
       },
       {
-        id: 'cli_verify', zone: 'z6', r: 1, c: 1, span: 1,
+        id: 'cli_verify', refUrl: 'reference/cli/validate/', zone: 'z6', r: 1, c: 1, span: 1,
         status: 'implemented', origin: 'python_cli',
         titleZh: '校验、对比与 NetCDF 双向 CLI (validate/compare/to-netcdf/from-netcdf)',
         titleEn: 'Verify & NetCDF CLI (validate / compare / to-netcdf / from-netcdf)',
@@ -2942,7 +2950,7 @@
         keywords: 'CLI validate compare to-netcdf from-netcdf strict atol'
       },
       {
-        id: 'cli_catalog', zone: 'z6', r: 2, c: 0, span: 1,
+        id: 'cli_catalog', refUrl: 'reference/cli/catalog/', zone: 'z6', r: 2, c: 0, span: 1,
         status: 'implemented', origin: 'python_cli',
         titleZh: '目录管理 CLI (catalog build/update/ls/query)',
         titleEn: 'Catalog CLI (catalog build / update / ls / query)',
@@ -2958,7 +2966,7 @@
         keywords: 'CLI catalog build update ls query SQLite'
       },
       {
-        id: 'cli_mars_rules', zone: 'z6', r: 2, c: 1, span: 1,
+        id: 'cli_mars_rules', refUrl: 'reference/cli/filter/', zone: 'z6', r: 2, c: 1, span: 1,
         status: 'implemented', origin: 'python_cli',
         titleZh: 'CLI 原生 MARS -w 语法与规则引擎',
         titleEn: 'Native CLI MARS -w Predicates & Rules',
@@ -2974,7 +2982,7 @@
         keywords: 'MARS -w where date to by levelist param levtype'
       },
       {
-        id: 'cli_zero_subproc', zone: 'z6', r: 3, c: 0, span: 1,
+        id: 'cli_zero_subproc', refUrl: 'reference/cli/', zone: 'z6', r: 3, c: 0, span: 1,
         status: 'implemented', origin: 'python_cli',
         titleZh: '零子进程 <=3.5 MiB Wheel 原生入口',
         titleEn: 'Zero-Subprocess <=3.5 MiB Wheel Entrypoint',
@@ -4128,6 +4136,9 @@
       if (m.status === 'candidate') {
         var added = isWishlisted(m.id);
         footHtml += '<button type="button" id="insp-wish-toggle" class="btn-block ' + (added ? 'btn-block--added' : 'btn-block--candidate') + '">' + escapeHtml(added ? t('insp.removeWish') : t('insp.addWish')) + '</button>';
+      } else if (m.refUrl) {
+        footHtml += '<a class="btn-block btn-block--primary" href="' + escapeHtml(m.refUrl) + '">' + escapeHtml(t('insp.viewRef')) + '</a>';
+        footHtml += '<a class="btn-block" href="' + REPO_URL + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(t('insp.viewRepo')) + '</a>';
       } else {
         footHtml += '<a class="btn-block btn-block--primary" href="' + REPO_URL + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(t('insp.viewRepo')) + '</a>';
       }
@@ -4348,7 +4359,10 @@
     function applyTheme(theme) {
       state.theme = theme === 'dark' ? 'dark' : 'light';
       document.documentElement.setAttribute('data-theme', state.theme);
-      try { localStorage.setItem('gribx-atlas-theme', state.theme); } catch (e) {}
+      try {
+        localStorage.setItem('gribx-atlas-theme', state.theme);
+        localStorage.setItem('gribx-theme', state.theme);
+      } catch (e) {}
       var icon = document.getElementById('theme-icon');
       if (icon) icon.textContent = state.theme === 'dark' ? '☀' : '◐';
       var themeBtn = document.getElementById('theme-toggle');
