@@ -9,6 +9,7 @@ from typing import Any, overload
 
 MAX_PREVIEW_ROWS = 12
 MAX_SUMMARY_VALUES = 10
+MAX_TABLE_ROWS = 60
 
 _STYLE = """<style>
 .gx-card {
@@ -178,6 +179,47 @@ def display_path(path: str | None) -> str | None:
     return base or path
 
 
+def _validate_max_rows(max_rows: int | None) -> int | None:
+    """Validate an optional non-negative integer row display limit."""
+    if max_rows is None:
+        return None
+    if isinstance(max_rows, bool) or not isinstance(max_rows, int):
+        raise TypeError(f"max_rows must be an integer or None, got {type(max_rows).__name__}")
+    if max_rows < 0:
+        raise ValueError(f"max_rows must be non-negative, got {max_rows}")
+    return max_rows
+
+
+def _slice_table_rows(
+    rows: Sequence[Sequence[Any]],
+    max_rows: int | None,
+) -> tuple[Sequence[Sequence[Any]], Sequence[Sequence[Any]], int]:
+    """Split table rows into leading/trailing preview slices and an omitted count."""
+    limit = _validate_max_rows(max_rows)
+    n_rows = len(rows)
+    if limit is None or n_rows <= limit:
+        return rows, (), 0
+    if limit == 0:
+        return (), (), n_rows
+    if limit == 1:
+        return rows[:1], (), n_rows - 1
+    head_count = (limit + 1) // 2
+    tail_count = limit - head_count
+    return rows[:head_count], rows[n_rows - tail_count :], n_rows - limit
+
+
+def _omission_label(omitted: int) -> str:
+    """Format an inline omission notice for display-capped table previews."""
+    noun = "row" if omitted == 1 else "rows"
+    return f"... ({omitted} {noun} omitted)"
+
+
+def _format_aligned_row(cells: Sequence[str], widths: Sequence[int]) -> str:
+    """Format a single table row padded to the computed column widths."""
+    padded = [(cells[idx] if idx < len(cells) else "").ljust(width) for idx, width in enumerate(widths)]
+    return "    " + "  ".join(padded).rstrip()
+
+
 def render_text_card(
     title: str,
     *,
@@ -186,6 +228,7 @@ def render_text_card(
     fields: Sequence[tuple[str, str]] = (),
     table: tuple[str, Sequence[str], Sequence[Sequence[Any]], int] | None = None,
     empty_note: str | None = None,
+    max_rows: int | None = None,
 ) -> str:
     """Render a multi-line plain-text inspection summary."""
     sub = f" {subtitle!r}" if subtitle else ""
@@ -196,13 +239,42 @@ def render_text_card(
         for key, val in fields:
             lines.append(f"  {key:<{width}} : {val}")
     if table is not None:
-        heading, _cols, rows, total = table
+        heading, cols, rows, total = table
         lines.append(f"  {heading}:")
         if not rows:
             lines.append(f"    {empty_note or '(empty)'}")
         else:
-            for row in rows:
-                lines.append("    " + "  ".join(str(c) for c in row))
+            head_rows, tail_rows, omitted = _slice_table_rows(rows, max_rows)
+            str_cols = [str(c) for c in cols]
+            str_head = [[str(c) for c in row] for row in head_rows]
+            str_tail = [[str(c) for c in row] for row in tail_rows]
+            n_cols = max(
+                (len(str_cols), *(len(r) for r in str_head), *(len(r) for r in str_tail)),
+                default=0,
+            )
+            if n_cols > 0:
+                widths = [0] * n_cols
+                for idx, col_name in enumerate(str_cols):
+                    widths[idx] = max(widths[idx], len(col_name))
+                for row_cells in (*str_head, *str_tail):
+                    for idx, cell in enumerate(row_cells):
+                        widths[idx] = max(widths[idx], len(cell))
+                if str_cols:
+                    lines.append(_format_aligned_row(str_cols, widths))
+                    lines.append("    " + "  ".join("-" * max(1, w) for w in widths))
+                for row_cells in str_head:
+                    lines.append(_format_aligned_row(row_cells, widths))
+                if omitted > 0:
+                    lines.append(f"    {_omission_label(omitted)}")
+                for row_cells in str_tail:
+                    lines.append(_format_aligned_row(row_cells, widths))
+            else:
+                for _ in str_head:
+                    lines.append("    ()")
+                if omitted > 0:
+                    lines.append(f"    {_omission_label(omitted)}")
+                for _ in str_tail:
+                    lines.append("    ()")
             if total > len(rows):
                 lines.append(f"    ... ({total - len(rows)} more)")
     elif empty_note:
@@ -218,6 +290,7 @@ def render_html_card(
     fields: Sequence[tuple[str, str]] = (),
     table: tuple[str, Sequence[str], Sequence[Sequence[Any]], int] | None = None,
     empty_note: str | None = None,
+    max_rows: int | None = None,
 ) -> str:
     """Render a scoped, theme-aware, HTML-escaped inspection card."""
     badge_parts = []
@@ -241,14 +314,23 @@ def render_html_card(
         if not rows:
             parts.append(f"<div class='gx-muted'>{esc(empty_note or '(empty)')}</div>")
         else:
+            head_rows, tail_rows, omitted = _slice_table_rows(rows, max_rows)
+            colspan = max(1, len(cols))
             head_cells = "".join(f"<th scope='col'>{esc(c)}</th>" for c in cols)
             body_rows = []
-            for row in rows:
+            for row in head_rows:
+                cells = "".join(f"<td>{esc(c)}</td>" for c in row)
+                body_rows.append(f"<tr>{cells}</tr>")
+            if omitted > 0:
+                body_rows.append(
+                    f"<tr><td colspan='{colspan}' class='gx-muted'>{esc(_omission_label(omitted))}</td></tr>"
+                )
+            for row in tail_rows:
                 cells = "".join(f"<td>{esc(c)}</td>" for c in row)
                 body_rows.append(f"<tr>{cells}</tr>")
             if total > len(rows):
                 body_rows.append(
-                    f"<tr><td colspan='{len(cols)}' class='gx-muted'>... ({total - len(rows)} more)</td></tr>"
+                    f"<tr><td colspan='{colspan}' class='gx-muted'>... ({total - len(rows)} more)</td></tr>"
                 )
             parts.append(
                 f"<div class='gx-table-wrap' tabindex='0' role='region' aria-label='{esc(heading)}'>"
@@ -265,7 +347,16 @@ def render_html_card(
 class FieldTable:
     """Lightweight metadata table container returned by ``FieldList.ls()`` and ``FieldList.describe()``."""
 
-    __slots__ = ("_columns", "_rows", "_title", "_heading", "_badges", "_total", "_empty_note")
+    __slots__ = (
+        "_columns",
+        "_rows",
+        "_title",
+        "_heading",
+        "_badges",
+        "_total",
+        "_empty_note",
+        "_max_rows",
+    )
 
     def __init__(
         self,
@@ -277,6 +368,7 @@ class FieldTable:
         badges: Sequence[str] = (),
         total: int | None = None,
         empty_note: str = "(empty)",
+        max_rows: int | None = MAX_TABLE_ROWS,
     ) -> None:
         self._columns: tuple[str, ...] = tuple(str(c) for c in columns)
         self._rows: tuple[tuple[Any, ...], ...] = tuple(tuple(r) for r in rows)
@@ -285,6 +377,7 @@ class FieldTable:
         self._badges: tuple[str, ...] = tuple(badges)
         self._total = len(self._rows) if total is None else int(total)
         self._empty_note = empty_note
+        self._max_rows: int | None = _validate_max_rows(max_rows)
 
     @property
     def columns(self) -> tuple[str, ...]:
@@ -295,6 +388,11 @@ class FieldTable:
     def rows(self) -> tuple[tuple[Any, ...], ...]:
         """Return table rows as a tuple of value tuples."""
         return self._rows
+
+    @property
+    def max_rows(self) -> int | None:
+        """Return the maximum number of rows rendered in ``__repr__`` and ``_repr_html_``."""
+        return self._max_rows
 
     def __len__(self) -> int:
         return len(self._rows)
@@ -331,6 +429,7 @@ class FieldTable:
                 badges=(f"{len(sliced)} rows",),
                 total=len(sliced),
                 empty_note=self._empty_note,
+                max_rows=self._max_rows,
             )
         if isinstance(item, bool):
             raise TypeError("FieldTable indices must be integers, slices, or column names, not bool")
@@ -351,7 +450,9 @@ class FieldTable:
         """Return a column-oriented dictionary mapping each column name to its list of values."""
         return {col: [row[idx] for row in self._rows] for idx, col in enumerate(self._columns)}
 
-    def __repr__(self) -> str:
+    def to_string(self, max_rows: int | None = None) -> str:
+        """Render the table as aligned plain text, optionally capped to ``max_rows`` preview rows."""
+        limit = _validate_max_rows(max_rows)
         fields = (("columns", ", ".join(self._columns)),) if self._columns else ()
         return render_text_card(
             self._title,
@@ -359,7 +460,11 @@ class FieldTable:
             fields=fields,
             table=(self._heading, self._columns, self._rows, self._total),
             empty_note=self._empty_note if not self._rows else None,
+            max_rows=limit,
         )
+
+    def __repr__(self) -> str:
+        return self.to_string(max_rows=self._max_rows)
 
     def _repr_html_(self) -> str:
         return render_html_card(
@@ -367,4 +472,5 @@ class FieldTable:
             badges=[(b, False) for b in self._badges],
             table=(self._heading, self._columns, self._rows, self._total),
             empty_note=self._empty_note if not self._rows else None,
+            max_rows=self._max_rows,
         )
