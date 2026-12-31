@@ -15,7 +15,7 @@
   <!-- Left legend -->
   <rect x="314" y="25" width="8" height="8" fill="#38bdf8"/>
   <text x="326" y="33" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#f2f1ee" fill-opacity="0.60">gribx</text>
-  <rect x="372" y="25" width="8" height="8" fill="#3f434e"/>
+  <rect x="372" y="25" width="8" height="8" fill="#6e7382"/>
   <text x="384" y="33" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#f2f1ee" fill-opacity="0.60">cfgrib</text>
 
   <!-- Left gridlines: 0–100 s across x=28..308 (2.8 px/s) -->
@@ -30,7 +30,7 @@
   <text x="422" y="64" text-anchor="end" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#2dd4bf">38×</text>
   <rect x="28" y="72" width="7.3" height="10" fill="#38bdf8"/>
   <text x="42" y="81" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#38bdf8">2.6 s</text>
-  <rect x="28" y="86" width="279.4" height="10" fill="#3f434e"/>
+  <rect x="28" y="86" width="279.4" height="10" fill="#6e7382"/>
   <text x="314" y="95" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#f2f1ee" fill-opacity="0.56">99.8 s</text>
 
   <!-- Row 2: 1.82 GiB GRIB -->
@@ -38,7 +38,7 @@
   <text x="422" y="126" text-anchor="end" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#2dd4bf">24×</text>
   <rect x="28" y="134" width="4.2" height="10" fill="#38bdf8"/>
   <text x="39" y="143" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#38bdf8">1.5 s</text>
-  <rect x="28" y="148" width="100.5" height="10" fill="#3f434e"/>
+  <rect x="28" y="148" width="100.5" height="10" fill="#6e7382"/>
   <text x="135" y="157" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#f2f1ee" fill-opacity="0.56">35.9 s</text>
 
   <!-- Row 3: 465 MiB GRIB -->
@@ -46,15 +46,15 @@
   <text x="422" y="188" text-anchor="end" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#2dd4bf">21×</text>
   <rect x="28" y="196" width="3" height="10" fill="#38bdf8"/>
   <text x="38" y="205" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#38bdf8">0.6 s</text>
-  <rect x="28" y="210" width="38.1" height="10" fill="#3f434e"/>
+  <rect x="28" y="210" width="38.1" height="10" fill="#6e7382"/>
   <text x="73" y="219" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#f2f1ee" fill-opacity="0.56">13.6 s</text>
 
   <!-- Left X-axis labels -->
-  <text x="28" y="250" text-anchor="middle" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#f2f1ee" fill-opacity="0.42">0</text>
-  <text x="98" y="250" text-anchor="middle" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#f2f1ee" fill-opacity="0.42">25</text>
-  <text x="168" y="250" text-anchor="middle" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#f2f1ee" fill-opacity="0.42">50</text>
-  <text x="238" y="250" text-anchor="middle" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#f2f1ee" fill-opacity="0.42">75</text>
-  <text x="308" y="250" text-anchor="middle" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#f2f1ee" fill-opacity="0.42">100 s</text>
+  <text x="28" y="250" text-anchor="middle" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#f2f1ee" fill-opacity="0.55">0</text>
+  <text x="98" y="250" text-anchor="middle" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#f2f1ee" fill-opacity="0.55">25</text>
+  <text x="168" y="250" text-anchor="middle" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#f2f1ee" fill-opacity="0.55">50</text>
+  <text x="238" y="250" text-anchor="middle" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#f2f1ee" fill-opacity="0.55">75</text>
+  <text x="308" y="250" text-anchor="middle" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#f2f1ee" fill-opacity="0.55">100 s</text>
 
   <!-- ==================== RIGHT: Peak Memory (GiB) ==================== -->
   <text x="478" y="34" font-family="'Archivo', 'Inter', -apple-system, 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="700" letter-spacing="-0.01em" fill="#f2f1ee">Peak Memory (GiB)</text>
@@ -62,7 +62,7 @@
   <!-- Right legend -->
   <rect x="764" y="25" width="8" height="8" fill="#38bdf8"/>
   <text x="776" y="33" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#f2f1ee" fill-opacity="0.60">gribx</text>
-  <rect x="822" y="25" width="8" height="8" fill="#3f434e"/>
+  <rect x="822" y="25" width="8" height="8" fill="#6e7382"/>
   <text x="834" y="33" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#f2f1ee" fill-opacity="0.60">cfgrib</text>
 
   <!-- Right gridlines: 0–9 GiB across x=478..766 (32 px/GiB) -->
@@ -76,7 +76,7 @@
   <text x="872" y="64" text-anchor="end" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#2dd4bf">−617 MiB</text>
   <rect x="478" y="72" width="236.8" height="10" fill="#38bdf8"/>
   <text x="722" y="81" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#38bdf8">7.4 GiB</text>
-  <rect x="478" y="86" width="256" height="10" fill="#3f434e"/>
+  <rect x="478" y="86" width="256" height="10" fill="#6e7382"/>
   <text x="741" y="95" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#f2f1ee" fill-opacity="0.56">8.0 GiB</text>
 
   <!-- Row 2: 1.82 GiB GRIB -->
@@ -84,7 +84,7 @@
   <text x="872" y="126" text-anchor="end" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#2dd4bf">−355 MiB</text>
   <rect x="478" y="134" width="121.6" height="10" fill="#38bdf8"/>
   <text x="607" y="143" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#38bdf8">3.8 GiB</text>
-  <rect x="478" y="148" width="131.2" height="10" fill="#3f434e"/>
+  <rect x="478" y="148" width="131.2" height="10" fill="#6e7382"/>
   <text x="616" y="157" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#f2f1ee" fill-opacity="0.56">4.1 GiB</text>
 
   <!-- Row 3: 465 MiB GRIB -->
@@ -92,14 +92,14 @@
   <text x="872" y="188" text-anchor="end" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700" fill="#2dd4bf">−82 MiB</text>
   <rect x="478" y="196" width="35.2" height="10" fill="#38bdf8"/>
   <text x="520" y="205" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" font-weight="700" fill="#38bdf8">1.1 GiB</text>
-  <rect x="478" y="210" width="38.4" height="10" fill="#3f434e"/>
+  <rect x="478" y="210" width="38.4" height="10" fill="#6e7382"/>
   <text x="523" y="219" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5" fill="#f2f1ee" fill-opacity="0.56">1.2 GiB</text>
 
   <!-- Right X-axis labels -->
-  <text x="478" y="250" text-anchor="middle" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#f2f1ee" fill-opacity="0.42">0</text>
-  <text x="574" y="250" text-anchor="middle" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#f2f1ee" fill-opacity="0.42">3</text>
-  <text x="670" y="250" text-anchor="middle" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#f2f1ee" fill-opacity="0.42">6</text>
-  <text x="766" y="250" text-anchor="middle" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#f2f1ee" fill-opacity="0.42">9 GiB</text>
+  <text x="478" y="250" text-anchor="middle" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#f2f1ee" fill-opacity="0.55">0</text>
+  <text x="574" y="250" text-anchor="middle" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#f2f1ee" fill-opacity="0.55">3</text>
+  <text x="670" y="250" text-anchor="middle" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#f2f1ee" fill-opacity="0.55">6</text>
+  <text x="766" y="250" text-anchor="middle" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="9.5" fill="#f2f1ee" fill-opacity="0.55">9 GiB</text>
 
   <!-- Quiet footer -->
   <text x="450" y="290" text-anchor="middle" font-family="'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" fill="#f2f1ee" fill-opacity="0.50">Lower is better · Bit-exact (max_abs = 0.0) · Zero .idx files · 26 threads</text>

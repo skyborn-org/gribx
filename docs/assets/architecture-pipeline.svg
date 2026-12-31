@@ -18,7 +18,7 @@
 
   <!-- Stage 1: mmap (MADV_RANDOM) -->
   <rect x="24" y="64" width="204" height="148" rx="8" fill="#ffffff" stroke="#0D4F8B" stroke-opacity="0.28" stroke-width="1.3"/>
-  <text x="126" y="92" text-anchor="middle" font-family="Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#0D9488">STAGE 01</text>
+  <text x="126" y="92" text-anchor="middle" font-family="Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#0F766E">STAGE 01</text>
   <text x="126" y="122" text-anchor="middle" font-family="'Helvetica Neue', Arial, sans-serif" font-size="15.5" font-weight="600" fill="#0F172A">mmap (MADV_RANDOM)</text>
   <text x="126" y="150" text-anchor="middle" font-family="Menlo, Monaco, Consolas, monospace" font-size="11" fill="#475569">GRIB1/2 section scan</text>
   <text x="126" y="170" text-anchor="middle" font-family="Menlo, Monaco, Consolas, monospace" font-size="11" fill="#475569">Zero .idx disk sidecars</text>
@@ -38,7 +38,7 @@
 
   <!-- Stage 3: Lock-Free Rayon SIMD Decoders -->
   <rect x="496" y="64" width="204" height="148" rx="8" fill="#0F766E" stroke="#0F766E" stroke-width="1.4"/>
-  <text x="598" y="92" text-anchor="middle" font-family="Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#FDE68A">STAGE 03</text>
+  <text x="598" y="92" text-anchor="middle" font-family="Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#FEF3C7">STAGE 03</text>
   <text x="598" y="122" text-anchor="middle" font-family="'Helvetica Neue', Arial, sans-serif" font-size="15.5" font-weight="600" fill="#F8FAFC">Rayon SIMD Decoders</text>
   <text x="598" y="150" text-anchor="middle" font-family="Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#CCFBF1">5.0 / 5.2 / 5.3 / 5.40</text>
   <text x="598" y="170" text-anchor="middle" font-family="Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#CCFBF1">5.41 / 5.42 / 5.50 / 5.51</text>
