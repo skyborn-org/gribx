@@ -2075,3 +2075,124 @@ def test_fieldlist_mixed_remote_and_row_scan_preserves_order_and_semantics(
     assert sorted(multi_calls) == [(2, False), (2, True)]
     assert got_mixed_dim.shape == (4, 48)
     np.testing.assert_array_equal(got_mixed_dim, ref_mixed_dim)
+
+
+def test_fieldlist_single_source_mixed_1d_and_2d_alt_scan_flatten(tmp_path: Path) -> None:
+    import gribx
+
+    ni, nj = 8, 6  # 48 points
+    grid_alt = {**_make_grid(ni, nj), "alternativeRowScanning": 1}
+
+    def _encode_1d(seq: int) -> tuple[np.ndarray, bytes]:
+        vals = np.round(100.0 + seq * 25.0 + np.arange(48, dtype=np.float64) * 0.25, 2)
+        raw = gribx.encode_grib2_message(
+            vals,
+            {
+                "gridType": "healpix",
+                "Nside": 2,
+                "orderingConvention": "ring",
+                "shortName": "t",
+                "typeOfLevel": "surface",
+                "level": 0,
+                "dataDate": 20240710 + seq,
+                "dataTime": 0,
+                "step": 0,
+            },
+            packing="simple",
+            bits_per_value=16,
+        )
+        return vals, raw
+
+    def _encode_2d_alt(seq: int) -> tuple[np.ndarray, bytes]:
+        logical = _make_values(nj, ni, 250.0 + seq * 15.0)
+        snaked = logical.copy()
+        snaked[1::2, :] = snaked[1::2, ::-1]
+        raw = gribx.encode_grib2_message(
+            snaked.ravel(),
+            {
+                **grid_alt,
+                "shortName": "t",
+                "typeOfLevel": "isobaricInhPa",
+                "level": 500 + seq * 100,
+                "dataDate": 20240710 + seq,
+                "dataTime": 0,
+                "step": 0,
+            },
+            packing="simple",
+            bits_per_value=16,
+        )
+        return logical.ravel(), raw
+
+    v1d_a, m1d_a = _encode_1d(0)
+    v1d_b, m1d_b = _encode_1d(1)
+    v2d_a, m2d_a = _encode_2d_alt(0)
+    v2d_b, m2d_b = _encode_2d_alt(1)
+
+    class _SingleSourceSpy:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+            self.calls: list[tuple[list[int], bool]] = []
+
+        def __len__(self) -> int:
+            return len(self._inner)
+
+        def metadata(self, *args: Any, **kwargs: Any) -> Any:
+            return self._inner.metadata(*args, **kwargs)
+
+        def meta_one(self, idx: int) -> Any:
+            return self._inner.meta_one(idx)
+
+        def decode_one(self, idx: int, **kwargs: Any) -> np.ndarray:
+            return self._inner.decode_one(idx, **kwargs)
+
+        def decode_batch(self, indices: list[int], **kwargs: Any) -> np.ndarray:
+            self.calls.append((list(indices), bool(kwargs.get("apply_alternative_row_scan"))))
+            return self._inner.decode_batch(indices, **kwargs)
+
+        def raw_message_bytes(self, idx: int) -> bytes:
+            return self._inner.raw_message_bytes(idx)
+
+        def sub_index(self, idx: int) -> int:
+            return self._inner.sub_index(idx)
+
+    # Test both [1D, 2D] and [2D, 1D] orders in single GRIB2 files
+    for order_name, payloads, expected_rows in (
+        ("1d_then_2d", [m1d_a, m2d_a], [v1d_a, v2d_a]),
+        ("2d_then_1d", [m2d_a, m1d_a], [v2d_a, v1d_a]),
+        ("interleaved", [m1d_a, m2d_a, m1d_b, m2d_b], [v1d_a, v2d_a, v1d_b, v2d_b]),
+    ):
+        grib_path = tmp_path / f"single_{order_name}.grib2"
+        grib_path.write_bytes(b"".join(payloads))
+
+        fl = gribx.open_fieldlist(grib_path)
+        assert len(fl._sources) == 1
+        got = fl.to_numpy(dtype="float64", flatten=True)
+        assert got.shape == (len(payloads), 48)
+        for i, exp in enumerate(expected_rows):
+            per_entry = fl[i].to_numpy(dtype="float64").ravel()
+            np.testing.assert_array_equal(got[i], per_entry)
+            np.testing.assert_allclose(got[i], exp, atol=0.05)
+
+        spy = _SingleSourceSpy(gribx.GribIndex.open(str(grib_path)))
+        spy_fl = gribx.FieldList.from_grib_index(spy)
+        spy_got = spy_fl.to_numpy(dtype="float64", flatten=True)
+        np.testing.assert_array_equal(spy_got, got)
+        assert len(spy.calls) == 2
+        assert {alt for _, alt in spy.calls} == {False, True}
+
+        # Explicit apply_alternative_row_scan=False keeps single-batch fast path
+        spy.calls.clear()
+        _ = spy_fl.to_numpy(dtype="float64", flatten=True, apply_alternative_row_scan=False)
+        assert spy.calls == [(list(range(len(payloads))), False)]
+
+        if order_name == "interleaved":
+            # Homogeneous 1D-only or 2D-only subsets keep single-batch fast path
+            spy.calls.clear()
+            got_1d_only = spy_fl[[0, 2]].to_numpy(dtype="float64", flatten=True)
+            assert spy.calls == [([0, 2], False)]
+            np.testing.assert_array_equal(got_1d_only, got[[0, 2]])
+
+            spy.calls.clear()
+            got_2d_only = spy_fl[[1, 3]].to_numpy(dtype="float64", flatten=True)
+            assert spy.calls == [([1, 3], True)]
+            np.testing.assert_array_equal(got_2d_only, got[[1, 3]])
