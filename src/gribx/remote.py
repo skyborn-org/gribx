@@ -12,6 +12,7 @@ import hmac
 import http.client
 import importlib
 import inspect
+import io
 import itertools
 import json
 import math
@@ -546,9 +547,20 @@ class _HttpKeepAliveClient:
         self.allow_env_proxy = allow_env_proxy
         self._header_provider = header_provider
         self._conns: dict[tuple[str, str], http.client.HTTPConnection] = {}
+        self._conns_lock = threading.Lock()
+        self._closed = False
         self._opener: urllib.request.OpenerDirector | None = None
         self._redirect_hosts: dict[str, str] = redirect_hosts if redirect_hosts is not None else {}
         self._redirect_lock = redirect_lock
+
+    def _drop_conn(self, key: tuple[str, str], conn: http.client.HTTPConnection) -> None:
+        with self._conns_lock:
+            if self._conns.get(key) is conn:
+                self._conns.pop(key, None)
+        try:
+            conn.close()
+        except Exception:
+            pass
 
     def _apply_cached_redirect(self, url: str) -> str:
         parsed = urllib.parse.urlsplit(url)
@@ -601,6 +613,7 @@ class _HttpKeepAliveClient:
         current_url = self._apply_cached_redirect(resolve_remote_url(url))
         retries = max(0, int(max_retries))
         s3_redirected = False
+        redirect_count = 0
         attempt = 0
 
         while True:
@@ -620,15 +633,19 @@ class _HttpKeepAliveClient:
                         headers.update({str(k): str(v) for k, v in signed.items()})
                     key = (scheme, parsed.netloc)
                     for sock_try in range(2):
-                        conn = self._conns.get(key)
-                        if conn is None:
-                            cls = (
-                                http.client.HTTPSConnection
-                                if scheme == "https"
-                                else http.client.HTTPConnection
-                            )
-                            conn = cls(parsed.netloc, timeout=self.timeout)
-                            self._conns[key] = conn
+                        with self._conns_lock:
+                            if self._closed:
+                                raise RuntimeError("HTTP keep-alive client is closed")
+                            conn = self._conns.get(key)
+                            reused_conn = conn is not None
+                            if conn is None:
+                                cls = (
+                                    http.client.HTTPSConnection
+                                    if scheme == "https"
+                                    else http.client.HTTPConnection
+                                )
+                                conn = cls(parsed.netloc, timeout=self.timeout)
+                                self._conns[key] = conn
                         try:
                             conn.request(method, path, headers=headers)
                             resp = conn.getresponse()
@@ -636,8 +653,7 @@ class _HttpKeepAliveClient:
                             resp_headers = {k.lower(): v for k, v in resp.getheaders()}
                             body = b"" if method == "HEAD" else resp.read()
                             if resp.will_close:
-                                self._conns.pop(key, None)
-                                conn.close()
+                                self._drop_conn(key, conn)
 
                             if status == 301 and not s3_redirected:
                                 rewritten = _rewrite_s3_region_redirect(current_url, status, resp_headers)
@@ -647,8 +663,28 @@ class _HttpKeepAliveClient:
                                     s3_redirected = True
                                     break
                             if 300 <= status < 400:
-                                use_opener = True
-                                break
+                                if status == 304:
+                                    if byte_range is not None and body:
+                                        body = body[byte_range[0] : byte_range[1] + 1]
+                                    return body, status, resp_headers
+                                location = resp_headers.get("location")
+                                if status in (301, 302, 303, 307, 308) and location:
+                                    redirect_count += 1
+                                    if redirect_count > urllib.request.HTTPRedirectHandler.max_redirections:
+                                        raise urllib.error.HTTPError(
+                                            current_url,
+                                            status,
+                                            resp.reason,
+                                            resp.headers,
+                                            io.BytesIO(body),
+                                        )
+                                    current_url = urllib.parse.urljoin(current_url, location)
+                                    if status == 303:
+                                        method = "GET"
+                                    break
+                                raise urllib.error.HTTPError(
+                                    current_url, status, resp.reason, resp.headers, io.BytesIO(body)
+                                )
                             if status in _TRANSIENT_HTTP_STATUSES:
                                 if attempt < retries:
                                     delay = _compute_retry_delay(attempt, retry_backoff, resp_headers)
@@ -657,11 +693,11 @@ class _HttpKeepAliveClient:
                                     attempt += 1
                                     break
                                 raise urllib.error.HTTPError(
-                                    current_url, status, resp.reason, resp.headers, None
+                                    current_url, status, resp.reason, resp.headers, io.BytesIO(body)
                                 )
                             if status >= 400:
                                 raise urllib.error.HTTPError(
-                                    current_url, status, resp.reason, resp.headers, None
+                                    current_url, status, resp.reason, resp.headers, io.BytesIO(body)
                                 )
                             if status == 200 and "content-length" not in resp_headers and body:
                                 resp_headers["content-length"] = str(len(body))
@@ -671,19 +707,15 @@ class _HttpKeepAliveClient:
                         except urllib.error.HTTPError:
                             raise
                         except TimeoutError:
-                            self._conns.pop(key, None)
-                            try:
-                                conn.close()
-                            except Exception:
-                                pass
+                            self._drop_conn(key, conn)
                             raise
                         except (http.client.HTTPException, OSError) as exc:
-                            self._conns.pop(key, None)
-                            try:
-                                conn.close()
-                            except Exception:
-                                pass
-                            if isinstance(exc, (ssl.SSLError, socket.gaierror)):
+                            self._drop_conn(key, conn)
+                            if isinstance(exc, socket.gaierror):
+                                raise
+                            if isinstance(exc, ssl.SSLError):
+                                if isinstance(exc, ssl.SSLEOFError) and reused_conn and sock_try == 0:
+                                    continue
                                 raise
                             if sock_try == 1:
                                 if _is_transient_transport_error(exc) and attempt < retries:
@@ -747,52 +779,94 @@ class _HttpKeepAliveClient:
                 raise
 
     def close(self) -> None:
-        for conn in self._conns.values():
+        with self._conns_lock:
+            self._closed = True
+            conns = list(self._conns.values())
+            self._conns.clear()
+        for conn in conns:
             try:
                 conn.close()
             except Exception:
                 pass
-        self._conns.clear()
 
 
 class _ThreadSafeHttpKeepAlivePool:
-    """Thread-safe pool of per-worker ``_HttpKeepAliveClient`` instances with shared redirect cache."""
+    """Thread-safe bounded LIFO pool of ``_HttpKeepAliveClient`` instances with shared redirect cache."""
 
     def __init__(
         self,
         timeout: float,
         allow_env_proxy: bool,
         header_provider: Callable[[str, str, dict[str, str]], Mapping[str, str]] | None = None,
+        *,
+        max_size: int | None = None,
     ) -> None:
         self.timeout = timeout
         self.allow_env_proxy = allow_env_proxy
+        self.max_size = None if max_size is None else max(1, int(max_size))
         self._header_provider = header_provider
-        self._local = threading.local()
         self._lock = threading.Lock()
-        self._clients: list[_HttpKeepAliveClient] = []
+        self._idle: list[_HttpKeepAliveClient] = []
+        self._active: set[_HttpKeepAliveClient] = set()
         self._redirect_hosts: dict[str, str] = {}
         self._gen = 0
+        self._pid = os.getpid()
         self._closed = False
 
-    def _get_client(self) -> _HttpKeepAliveClient:
+    @property
+    def _clients(self) -> list[_HttpKeepAliveClient]:
+        with self._lock:
+            return [*self._idle, *self._active]
+
+    def _checkout_client(self) -> tuple[_HttpKeepAliveClient, int]:
         with self._lock:
             if self._closed:
                 raise RuntimeError("HTTP keep-alive pool is closed")
-            client: _HttpKeepAliveClient | None = getattr(self._local, "client", None)
-            client_gen: int = getattr(self._local, "gen", -1)
-            if client is not None and client_gen == self._gen:
-                return client
-            client = _HttpKeepAliveClient(
-                self.timeout,
-                self.allow_env_proxy,
-                header_provider=self._header_provider,
-                redirect_hosts=self._redirect_hosts,
-                redirect_lock=self._lock,
-            )
-            self._clients.append(client)
-            self._local.client = client
-            self._local.gen = self._gen
-            return client
+            cur_pid = os.getpid()
+            if cur_pid != self._pid:
+                # Discard inherited parent sockets after fork without closing shared TLS state.
+                self._idle.clear()
+                self._active.clear()
+                self._gen += 1
+                self._pid = cur_pid
+            if self._idle:
+                client = self._idle.pop()
+            else:
+                client = _HttpKeepAliveClient(
+                    self.timeout,
+                    self.allow_env_proxy,
+                    header_provider=self._header_provider,
+                    redirect_hosts=self._redirect_hosts,
+                    redirect_lock=self._lock,
+                )
+            self._active.add(client)
+            return client, self._gen
+
+    def _checkin_client(self, client: _HttpKeepAliveClient, client_gen: int) -> None:
+        close_client = False
+        with self._lock:
+            self._active.discard(client)
+            cur_pid = os.getpid()
+            if cur_pid != self._pid:
+                self._idle.clear()
+                self._active.clear()
+                self._gen += 1
+                self._pid = cur_pid
+                return
+            if (
+                self._closed
+                or client_gen != self._gen
+                or (self.max_size is not None and len(self._idle) >= self.max_size)
+            ):
+                close_client = True
+            else:
+                self._idle.append(client)
+        if close_client:
+            client.close()
+
+    def _get_client(self) -> _HttpKeepAliveClient:
+        client, _ = self._checkout_client()
+        return client
 
     def fetch(
         self,
@@ -824,36 +898,44 @@ class _ThreadSafeHttpKeepAlivePool:
         retry_backoff: float = _DEFAULT_RETRY_BACKOFF,
         timeout: float | None = None,
     ) -> tuple[bytes, int, dict[str, str]]:
-        client = self._get_client()
-        if timeout is None:
-            return client.fetch_with_meta(
-                url,
-                byte_range,
-                method=method,
-                max_retries=max_retries,
-                retry_backoff=retry_backoff,
-            )
-        prev_timeout = client.timeout
-        client.timeout = timeout
+        client, client_gen = self._checkout_client()
         try:
-            return client.fetch_with_meta(
-                url,
-                byte_range,
-                method=method,
-                max_retries=max_retries,
-                retry_backoff=retry_backoff,
-            )
+            if timeout is None:
+                return client.fetch_with_meta(
+                    url,
+                    byte_range,
+                    method=method,
+                    max_retries=max_retries,
+                    retry_backoff=retry_backoff,
+                )
+            prev_timeout = client.timeout
+            client.timeout = timeout
+            try:
+                return client.fetch_with_meta(
+                    url,
+                    byte_range,
+                    method=method,
+                    max_retries=max_retries,
+                    retry_backoff=retry_backoff,
+                )
+            finally:
+                client.timeout = prev_timeout
         finally:
-            client.timeout = prev_timeout
+            self._checkin_client(client, client_gen)
 
     def close(self) -> None:
         with self._lock:
             self._closed = True
             self._gen += 1
-            clients = list(self._clients)
-            self._clients.clear()
-        self._local.client = None
-        self._local.gen = -1
+            cur_pid = os.getpid()
+            if cur_pid != self._pid:
+                self._idle.clear()
+                self._active.clear()
+                self._pid = cur_pid
+                return
+            clients = [*self._idle, *self._active]
+            self._idle.clear()
+            self._active.clear()
         for client in clients:
             client.close()
 
@@ -5692,6 +5774,56 @@ class GribManifestStore(MutableMapping[str, bytes]):
             **self._data_grid_shapes,
             **self._coord_grid_shapes,
         }
+        self._http_pool_lock = threading.Lock()
+        self._http_pool: _ThreadSafeHttpKeepAlivePool | None = None
+        self._http_pool_finalizer: weakref.finalize | None = None
+        self._closed = False
+
+    def _get_http_pool(self) -> _ThreadSafeHttpKeepAlivePool:
+        with self._http_pool_lock:
+            if self._closed:
+                raise RuntimeError("GribManifestStore is closed")
+            if self._http_pool is None:
+                pool = _ThreadSafeHttpKeepAlivePool(
+                    _effective_timeout(self._connect_timeout, self._read_timeout),
+                    self._allow_env_proxy,
+                    max_size=self._max_concurrency,
+                )
+                self._http_pool = pool
+                self._http_pool_finalizer = weakref.finalize(self, pool.close)
+            return self._http_pool
+
+    def close(self) -> None:
+        """Close any persistent HTTP keep-alive sockets owned by this store."""
+        with self._http_pool_lock:
+            self._closed = True
+            pool = self._http_pool
+            self._http_pool = None
+            finalizer = self._http_pool_finalizer
+            self._http_pool_finalizer = None
+        if finalizer is not None:
+            finalizer.detach()
+        if pool is not None:
+            pool.close()
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = self.__dict__.copy()
+        state["_http_pool_lock"] = None
+        state["_http_pool"] = None
+        state["_http_pool_finalizer"] = None
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._http_pool_lock = threading.Lock()
+        self._http_pool = None
+        self._http_pool_finalizer = None
+
+    def __enter__(self) -> GribManifestStore:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
 
     def to_virtual_references_json(self) -> str:
         """Return the underlying Kerchunk v1 / VirtualiZarr JSON document."""
@@ -5717,6 +5849,8 @@ class GribManifestStore(MutableMapping[str, bytes]):
 
     def read_chunk_bytes(self, var_name: str, chunk_key: str | Sequence[int]) -> bytes:
         """Read exact compressed GRIB message bytes ``[offset : offset + length]`` for a virtual chunk."""
+        if self._closed:
+            raise RuntimeError("GribManifestStore is closed")
         ref = self.get_chunk_ref(var_name, chunk_key)
         if ref is None:
             raise KeyError(f"missing virtual chunk {var_name}/{chunk_key}")
@@ -5749,13 +5883,7 @@ class GribManifestStore(MutableMapping[str, bytes]):
                 read_timeout=self._read_timeout,
             )
         else:
-            raw, _ = _fetch_http_sync(
-                location,
-                byte_range,
-                connect_timeout=self._connect_timeout,
-                read_timeout=self._read_timeout,
-                allow_env_proxy=self._allow_env_proxy,
-            )
+            raw, _ = self._get_http_pool().fetch(location, byte_range)
         if len(raw) != length:
             raise EOFError(
                 f"short remote read on {location!r} at range={byte_range}: expected {length} bytes, got {len(raw)}"

@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
+import gc
+import http.client
 import http.server
 import json
 import os
@@ -818,11 +821,19 @@ def _start_range_http_server(
     payload: bytes,
     *,
     delay_s: float = 0.0,
+    keep_alive: bool = False,
 ) -> tuple[socketserver.TCPServer, str, dict[str, int]]:
-    stats = {"in_flight": 0, "peak": 0, "requests": 0}
+    stats = {"in_flight": 0, "peak": 0, "requests": 0, "connections": 0}
     stats_lock = threading.Lock()
 
     class _Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1" if keep_alive else "HTTP/1.0"
+
+        def setup(self) -> None:
+            super().setup()
+            with stats_lock:
+                stats["connections"] += 1
+
         def do_GET(self) -> None:
             with stats_lock:
                 stats["in_flight"] += 1
@@ -841,6 +852,8 @@ def _start_range_http_server(
                     self.send_response(206)
                     self.send_header("Content-Range", f"bytes {start}-{end}/{len(payload)}")
                     self.send_header("Content-Length", str(len(chunk)))
+                    if keep_alive:
+                        self.send_header("Connection", "keep-alive")
                     self.end_headers()
                     try:
                         self.wfile.write(chunk)
@@ -849,6 +862,8 @@ def _start_range_http_server(
                 else:
                     self.send_response(200)
                     self.send_header("Content-Length", str(len(payload)))
+                    if keep_alive:
+                        self.send_header("Connection", "keep-alive")
                     self.end_headers()
                     try:
                         self.wfile.write(payload)
@@ -1168,3 +1183,530 @@ def test_zarr_v3_manifest_adapter_async_concurrency_nonblocking_and_multi_loop()
     explicit_store = gribx.to_zarr_manifest_store(vjson, max_concurrency=4)
     with gribx.resource_budget(num_workers=2):
         assert explicit_store.as_zarr_store()._max_concurrency == 4
+
+
+def _build_remote_chunks_manifest(
+    url: str,
+    num_chunks: int,
+) -> tuple[bytes, list[bytes], list[tuple[int, int]], str]:
+    msgs: list[bytes] = []
+    spans: list[tuple[int, int]] = []
+    offset = 0
+    for i in range(num_chunks):
+        msg = _encode_msg(_make_field_f64(260.0 + i), short_name="t", date=20240801, step=i * 6)
+        msgs.append(msg)
+        spans.append((offset, len(msg)))
+        offset += len(msg)
+    blob = b"".join(msgs)
+    vjson = gribx.to_virtual_references(
+        [
+            {"var_name": "t", "chunk_key": f"{i}.0.0", "url": url, "offset": off, "length": ln}
+            for i, (off, ln) in enumerate(spans)
+        ],
+        specs=[
+            {
+                "name": "t",
+                "shape": [num_chunks, 5, 8],
+                "chunks": [1, 5, 8],
+                "dtype": "<f8",
+                "dims": ["step", "latitude", "longitude"],
+                "codec_id": "gribx.grib2",
+            }
+        ],
+    )
+    return blob, msgs, spans, vjson
+
+
+def test_manifest_store_reuses_http_keepalive_connections(tmp_path: Path) -> None:
+    num_chunks = 12
+    blob, msgs, spans, placeholder_vjson = _build_remote_chunks_manifest(
+        "http://placeholder.invalid/chunks.grib2", num_chunks
+    )
+    srv, url, stats = _start_range_http_server(blob, keep_alive=True)
+    vjson = placeholder_vjson.replace("http://placeholder.invalid/chunks.grib2", url)
+    try:
+        # 1. Sequential reads reuse a single TCP connection across all 12 chunks.
+        with gribx.to_zarr_manifest_store(vjson) as store:
+            assert store._http_pool is None
+            for i in range(num_chunks):
+                raw = store.read_chunk_bytes("t", f"{i}.0.0")
+                assert raw == msgs[i]
+            assert stats["requests"] == num_chunks
+            assert stats["connections"] == 1
+            assert store._http_pool is not None
+            assert len(store._http_pool._clients) == 1
+
+        # 2. Local-file manifests and custom-fetcher stores never allocate an HTTP pool.
+        local_file = tmp_path / "local_chunks.grib2"
+        local_file.write_bytes(blob)
+        local_vjson = placeholder_vjson.replace(
+            "http://placeholder.invalid/chunks.grib2", local_file.as_uri()
+        )
+        local_store = gribx.to_zarr_manifest_store(local_vjson)
+        assert local_store.read_chunk_bytes("t", "0.0.0") == msgs[0]
+        assert local_store._http_pool is None
+
+        custom_store = gribx.to_zarr_manifest_store(
+            vjson,
+            fetcher=lambda _u, rng: blob[rng[0] : rng[1] + 1],
+        )
+        assert custom_store.read_chunk_bytes("t", "0.0.0") == msgs[0]
+        assert custom_store._http_pool is None
+
+        # 3. Concurrent Zarr v3 and xarray reads bound TCP connections to active workers.
+        zarr_mod = pytest.importorskip("zarr")
+        if int(zarr_mod.__version__.split(".", 1)[0]) >= 3:
+            from zarr.core.buffer import default_buffer_prototype
+
+            stats["connections"] = 0
+            stats["requests"] = 0
+            with gribx.to_zarr_manifest_store(vjson, max_concurrency=3) as conc_store:
+                adapter = conc_store.as_zarr_store(max_concurrency=3)
+                proto = default_buffer_prototype()
+                keys = [(f"t/c/{i}/0/0", None) for i in range(num_chunks)]
+
+                async def _read_bounded() -> list[Any]:
+                    loop = asyncio.get_running_loop()
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor:
+                        loop.set_default_executor(executor)
+                        return await adapter.get_partial_values(proto, keys)
+
+                bufs = asyncio.run(_read_bounded())
+                assert len(bufs) == num_chunks
+                assert stats["requests"] == num_chunks
+                assert 1 <= stats["connections"] <= 3
+                assert conc_store._http_pool is not None
+                assert len(conc_store._http_pool._clients) <= 3
+
+                # Concurrent burst over the default asyncio.to_thread executor stays bounded to max_concurrency.
+                stats["connections"] = 0
+                stats["requests"] = 0
+                with gribx.to_zarr_manifest_store(vjson, max_concurrency=3) as burst_store:
+                    burst_adapter = burst_store.as_zarr_store(max_concurrency=3)
+                    burst_keys = [(f"t/c/{i % num_chunks}/0/0", None) for i in range(64)]
+                    burst_out = asyncio.run(burst_adapter.get_partial_values(proto, burst_keys))
+                    assert len(burst_out) == 64
+                    assert stats["requests"] == 64
+                    assert 1 <= stats["connections"] <= 3
+                    assert burst_store._http_pool is not None
+                    assert len(burst_store._http_pool._idle) <= 3
+                    assert len(burst_store._http_pool._active) == 0
+
+                # Zarr open_zarr + xarray to_xarray parity on the same pooled store.
+                grp = conc_store.open_zarr(max_concurrency=3)
+                arr = grp["t"][:]
+                ds = conc_store.to_xarray(max_concurrency=3)
+                try:
+                    xr_vals = ds["t"].values
+                finally:
+                    ds.close()
+                for i in range(num_chunks):
+                    expected = _make_field_f64(260.0 + i)
+                    np.testing.assert_allclose(arr[i], expected, rtol=0.0, atol=1e-4)
+                    np.testing.assert_allclose(xr_vals[i], expected, rtol=0.0, atol=1e-4)
+                assert 1 <= stats["connections"] <= 3
+                assert stats["connections"] < stats["requests"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_manifest_store_caches_s3_region_redirect(monkeypatch: pytest.MonkeyPatch) -> None:
+    num_chunks = 4
+    s3_url = "s3://demo-bucket/forecast/chunks.grib2"
+    blob, msgs, _, vjson = _build_remote_chunks_manifest(s3_url, num_chunks)
+
+    host_hits: dict[str, int] = {}
+    hits_lock = threading.Lock()
+
+    class _FakeResp:
+        def __init__(self, status: int, headers: list[tuple[str, str]], body: bytes) -> None:
+            self.status = status
+            self.reason = "Moved Permanently" if status == 301 else "Partial Content"
+            self._headers = headers
+            self.headers = http.client.HTTPMessage()
+            for k, v in headers:
+                self.headers[k] = v
+            self._body = body
+            self.will_close = False
+
+        def getheaders(self) -> list[tuple[str, str]]:
+            return list(self._headers)
+
+        def read(self) -> bytes:
+            return self._body
+
+    class _FakeHTTPSConnection:
+        def __init__(self, host: str, timeout: float | None = None) -> None:
+            self.host = host
+            self.timeout = timeout
+            self._last_resp: _FakeResp | None = None
+
+        def request(self, method: str, path: str, headers: dict[str, str] | None = None) -> None:
+            with hits_lock:
+                host_hits[self.host] = host_hits.get(self.host, 0) + 1
+            if self.host == "demo-bucket.s3.amazonaws.com":
+                self._last_resp = _FakeResp(
+                    301,
+                    [("x-amz-bucket-region", "us-west-2"), ("Content-Length", "0")],
+                    b"",
+                )
+                return
+            assert self.host == "demo-bucket.s3.us-west-2.amazonaws.com"
+            rng = (headers or {}).get("Range", "")
+            assert rng.startswith("bytes=")
+            s_str, e_str = rng[6:].split("-", 1)
+            start, end = int(s_str), int(e_str)
+            chunk = blob[start : end + 1]
+            self._last_resp = _FakeResp(
+                206,
+                [
+                    ("Content-Range", f"bytes {start}-{end}/{len(blob)}"),
+                    ("Content-Length", str(len(chunk))),
+                ],
+                chunk,
+            )
+
+        def getresponse(self) -> _FakeResp:
+            assert self._last_resp is not None
+            return self._last_resp
+
+        def close(self) -> None:
+            return
+
+    monkeypatch.setattr(http.client, "HTTPSConnection", _FakeHTTPSConnection)
+
+    with gribx.to_zarr_manifest_store(vjson) as store:
+        for i in range(num_chunks):
+            assert store.read_chunk_bytes("t", f"{i}.0.0") == msgs[i]
+        assert host_hits.get("demo-bucket.s3.amazonaws.com") == 1
+        assert host_hits.get("demo-bucket.s3.us-west-2.amazonaws.com") == num_chunks
+
+    # Concurrent threads share the cached redirect without corrupting pool state.
+    host_hits.clear()
+    with gribx.to_zarr_manifest_store(vjson, max_concurrency=4) as conc_store:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(
+                pool.map(lambda i: conc_store.read_chunk_bytes("t", f"{i}.0.0"), range(num_chunks))
+            )
+        assert results == msgs
+        assert host_hits.get("demo-bucket.s3.us-west-2.amazonaws.com") == num_chunks
+        assert host_hits.get("demo-bucket.s3.amazonaws.com", 0) >= 1
+
+
+def test_manifest_store_pickle_deepcopy_fork_and_closed_scope(tmp_path: Path) -> None:
+    import copy
+    import pickle
+
+    num_chunks = 2
+    blob, msgs, _, placeholder_vjson = _build_remote_chunks_manifest(
+        "http://placeholder.invalid/serial.grib2", num_chunks
+    )
+    local_file = tmp_path / "serial.grib2"
+    local_file.write_bytes(blob)
+    local_vjson = placeholder_vjson.replace("http://placeholder.invalid/serial.grib2", local_file.as_uri())
+
+    # Open local store is picklable and deepcopyable; closed store stays closed after unpickling.
+    store = gribx.to_zarr_manifest_store(local_vjson)
+    restored = pickle.loads(pickle.dumps(store))
+    assert restored.read_chunk_bytes("t", "0.0.0") == msgs[0]
+    cloned = copy.deepcopy(store)
+    assert cloned.read_chunk_bytes("t", "1.0.0") == msgs[1]
+    store.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        store.read_chunk_bytes("t", "0.0.0")
+    closed_restored = pickle.loads(pickle.dumps(store))
+    with pytest.raises(RuntimeError, match="closed"):
+        closed_restored.read_chunk_bytes("t", "0.0.0")
+
+    # Custom-fetcher store also rejects reads after close().
+    custom_store = gribx.to_zarr_manifest_store(
+        local_vjson,
+        fetcher=lambda _u, rng: blob[rng[0] : rng[1] + 1],
+    )
+    custom_store.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        custom_store.read_chunk_bytes("t", "0.0.0")
+
+    # Remote store remains picklable/deepcopyable even after activating its HTTP pool,
+    # and post-fork child discards parent sockets instead of sharing FDs/TLS state.
+    srv, url, _ = _start_range_http_server(blob, keep_alive=True)
+    vjson = placeholder_vjson.replace("http://placeholder.invalid/serial.grib2", url)
+    try:
+        with gribx.to_zarr_manifest_store(vjson) as rstore:
+            assert rstore.read_chunk_bytes("t", "0.0.0") == msgs[0]
+            assert rstore._http_pool is not None
+            assert len(rstore._http_pool._idle) == 1
+            parent_client = rstore._http_pool._idle[0]
+            r_unpickled = pickle.loads(pickle.dumps(rstore))
+            try:
+                assert r_unpickled._http_pool is None
+                assert r_unpickled.read_chunk_bytes("t", "1.0.0") == msgs[1]
+            finally:
+                r_unpickled.close()
+
+            if hasattr(os, "fork"):
+                read_fd, write_fd = os.pipe()
+                pid = os.fork()
+                if pid == 0:
+                    try:
+                        os.close(read_fd)
+                        assert rstore._http_pool is not None
+                        child_client, child_gen = rstore._http_pool._checkout_client()
+                        rstore._http_pool._checkin_client(child_client, child_gen)
+                        ok = (
+                            child_client is not parent_client
+                            and rstore.read_chunk_bytes("t", "1.0.0") == msgs[1]
+                        )
+                        os.write(write_fd, b"OK" if ok else b"FAIL")
+                    except BaseException as exc:
+                        os.write(write_fd, f"ERR:{exc}".encode())
+                    finally:
+                        os.close(write_fd)
+                        os._exit(0)
+                os.close(write_fd)
+                child_msg = os.read(read_fd, 4096)
+                os.close(read_fd)
+                _, status = os.waitpid(pid, 0)
+                assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
+                assert child_msg == b"OK", child_msg
+                assert rstore.read_chunk_bytes("t", "0.0.0") == msgs[0]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_http_keepalive_error_body_retries_redirects_ssl_eof_and_proxy_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ssl
+    import urllib.error
+
+    from gribx.remote import _ThreadSafeHttpKeepAlivePool
+
+    # 1. HTTP 401/403/404 preserve response body and do not retry; 429/503 retry and succeed.
+    req_counts: dict[str, int] = {}
+
+    class _StatusHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self) -> None:
+            req_counts[self.path] = req_counts.get(self.path, 0) + 1
+            count = req_counts[self.path]
+            if self.path in ("/e401", "/e403", "/e404"):
+                code = int(self.path[2:])
+                body = f"denied-{code}".encode()
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.path in ("/r429", "/r503") and count == 1:
+                code = int(self.path[2:])
+                body = b"retry-me"
+                self.send_response(code)
+                self.send_header("Retry-After", "0")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.path in ("/redir302", "/redir307"):
+                self.send_response(int(self.path[6:]))
+                self.send_header("Location", "/final")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            body = b"payload-ok"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _StatusHandler)
+    srv.daemon_threads = True
+    port = srv.server_address[1]
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{port}"
+    pool = _ThreadSafeHttpKeepAlivePool(timeout=5.0, allow_env_proxy=False)
+    try:
+        # Bogus proxy env vars must be ignored when allow_env_proxy=False.
+        monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+        monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+        monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
+        monkeypatch.setenv("https_proxy", "http://127.0.0.1:1")
+
+        for code in (401, 403, 404):
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                pool.fetch(f"{base}/e{code}", None, max_retries=2, retry_backoff=0.0)
+            assert exc_info.value.code == code
+            assert exc_info.value.read() == f"denied-{code}".encode()
+            assert req_counts[f"/e{code}"] == 1
+
+        for code in (429, 503):
+            body, _ = pool.fetch(f"{base}/r{code}", None, max_retries=2, retry_backoff=0.0)
+            assert body == b"payload-ok"
+            assert req_counts[f"/r{code}"] == 2
+
+        for code in (302, 307):
+            req_counts["/final"] = 0
+            body, _ = pool.fetch(f"{base}/redir{code}", None, max_retries=1, retry_backoff=0.0)
+            assert body == b"payload-ok"
+            assert req_counts[f"/redir{code}"] == 1
+            assert req_counts["/final"] == 1
+    finally:
+        pool.close()
+        srv.shutdown()
+        srv.server_close()
+
+    # 2. Reused HTTPS socket hitting ssl.SSLEOFError reconnects once; cert error fails immediately.
+    tls_calls = 0
+
+    class _FakeTlsResp:
+        status = 200
+        reason = "OK"
+        will_close = False
+        headers = http.client.HTTPMessage()
+
+        def getheaders(self) -> list[tuple[str, str]]:
+            return [("Content-Length", "2")]
+
+        def read(self) -> bytes:
+            return b"ok"
+
+    class _FakeTlsConn:
+        def __init__(self, host: str, timeout: float | None = None) -> None:
+            self.host = host
+            self.timeout = timeout
+
+        def request(self, method: str, path: str, headers: dict[str, str] | None = None) -> None:
+            nonlocal tls_calls
+            tls_calls += 1
+            if path == "/eof" and tls_calls == 2:
+                raise ssl.SSLEOFError("EOF occurred in violation of protocol")
+            if path == "/cert":
+                raise ssl.SSLCertVerificationError("certificate verify failed")
+
+        def getresponse(self) -> _FakeTlsResp:
+            return _FakeTlsResp()
+
+        def close(self) -> None:
+            return
+
+    monkeypatch.setattr(http.client, "HTTPSConnection", _FakeTlsConn)
+    tls_pool = _ThreadSafeHttpKeepAlivePool(timeout=5.0, allow_env_proxy=False)
+    try:
+        body, _ = tls_pool.fetch("https://example.invalid/eof", None, max_retries=0, retry_backoff=0.0)
+        assert body == b"ok"
+        body2, _ = tls_pool.fetch("https://example.invalid/eof", None, max_retries=0, retry_backoff=0.0)
+        assert body2 == b"ok"
+        assert tls_calls == 3  # initial + stale EOF + fresh retry
+
+        tls_calls = 0
+        with pytest.raises(ssl.SSLCertVerificationError):
+            tls_pool.fetch("https://example.invalid/cert", None, max_retries=2, retry_backoff=0.0)
+        assert tls_calls == 1
+    finally:
+        tls_pool.close()
+
+
+def test_http_keepalive_client_close_is_thread_safe() -> None:
+    from gribx.remote import _HttpKeepAliveClient
+
+    client = _HttpKeepAliveClient(timeout=2.0, allow_env_proxy=False)
+    stop = threading.Event()
+    errors: list[BaseException] = []
+
+    def _mutate() -> None:
+        i = 0
+        while not stop.is_set():
+            key = ("http", f"host-{i % 16}.invalid")
+            with client._conns_lock:
+                client._conns[key] = http.client.HTTPConnection(key[1], timeout=1.0)
+            i += 1
+
+    def _closer() -> None:
+        for _ in range(50):
+            try:
+                client.close()
+            except BaseException as exc:
+                errors.append(exc)
+                return
+
+    t_mut = threading.Thread(target=_mutate)
+    t_close = threading.Thread(target=_closer)
+    t_mut.start()
+    t_close.start()
+    t_close.join()
+    stop.set()
+    t_mut.join()
+    client.close()
+    assert not errors
+
+
+def test_manifest_store_http_pool_lifecycle_and_multi_loop_pruning() -> None:
+    num_chunks = 6
+    blob, msgs, _, placeholder_vjson = _build_remote_chunks_manifest(
+        "http://placeholder.invalid/lifecycle.grib2", num_chunks
+    )
+    srv, url, _ = _start_range_http_server(blob, keep_alive=True)
+    vjson = placeholder_vjson.replace("http://placeholder.invalid/lifecycle.grib2", url)
+    try:
+        # 1. Context manager and close() close pooled sockets and reject further remote reads.
+        with gribx.to_zarr_manifest_store(vjson) as store:
+            assert store.read_chunk_bytes("t", "0.0.0") == msgs[0]
+            pool = store._http_pool
+            assert pool is not None
+            assert len(pool._clients) == 1
+        assert store._http_pool is None
+        assert pool._closed is True
+        assert len(pool._clients) == 0
+        store.close()  # idempotent
+        with pytest.raises(RuntimeError, match="closed"):
+            store.read_chunk_bytes("t", "1.0.0")
+
+        # 2. GC finalizer closes the pool automatically if close() was not called.
+        unclosed = gribx.to_zarr_manifest_store(vjson)
+        assert unclosed.read_chunk_bytes("t", "0.0.0") == msgs[0]
+        gc_pool = unclosed._http_pool
+        assert gc_pool is not None
+        assert gc_pool._closed is False
+        del unclosed
+        gc.collect()
+        assert gc_pool._closed is True
+        assert len(gc_pool._clients) == 0
+
+        # 3. Discarding a Zarr v3 adapter does not close the shared store pool,
+        #    and reusing one store across multiple asyncio.run loops prunes dead-thread clients.
+        zarr_mod = pytest.importorskip("zarr")
+        if int(zarr_mod.__version__.split(".", 1)[0]) >= 3:
+            from zarr.core.buffer import default_buffer_prototype
+
+            proto = default_buffer_prototype()
+            keys = [(f"t/c/{i}/0/0", None) for i in range(4)]
+            with gribx.to_zarr_manifest_store(vjson, max_concurrency=2) as shared_store:
+                adapter_a = shared_store.as_zarr_store(max_concurrency=2)
+                asyncio.run(adapter_a.get_partial_values(proto, keys[:2]))
+                del adapter_a
+                gc.collect()
+                assert shared_store._http_pool is not None
+                assert shared_store._http_pool._closed is False
+
+                adapter_b = shared_store.as_zarr_store(max_concurrency=2)
+                for _ in range(4):
+
+                    async def _run_loop() -> list[Any]:
+                        loop = asyncio.get_running_loop()
+                        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+                            loop.set_default_executor(executor)
+                            return await adapter_b.get_partial_values(proto, keys)
+
+                    out = asyncio.run(_run_loop())
+                    assert len(out) == 4
+                    assert len(shared_store._http_pool._clients) <= 2
+    finally:
+        srv.shutdown()
+        srv.server_close()
