@@ -832,10 +832,11 @@ fn assemble_grib1_metadata(
         Some((s, e)) => (StepValue::Int(s), StepValue::Int(e), step_unit),
         None => {
             // `G1StepRange.cc:206-210` falls back to unitOfTimeRange when unrepresentable in `h`.
-            let fb_unit = if f.unit_of_time_range == 254 {
-                15
-            } else {
-                f.unit_of_time_range
+            let fb_unit = match f.unit_of_time_range {
+                13 => 14,
+                14 => 15,
+                15 | 254 => 13,
+                u => u,
             };
             match grib1_steps(
                 f.p1,
@@ -2668,5 +2669,58 @@ mod tests {
         assert_eq!(cache.misses(), total_unique);
         assert_eq!(cache.hits(), 0);
         assert_eq!(cache.len(), 512);
+    }
+
+    #[test]
+    fn grib1_step_unit_fallback_maps_table4_subhour_and_second_units() {
+        let reg = Registry::global();
+        let make_msg = |unit_of_time_range: i64, p1: i64| -> Grib1Fields {
+            Grib1Fields {
+                century: 21,
+                year_of_century: 26,
+                month: 5,
+                day: 1,
+                hour: 0,
+                minute: 0,
+                unit_of_time_range,
+                p1,
+                p2: 0,
+                time_range_indicator: 0,
+                step_units: 1,
+                ..Grib1Fields::default()
+            }
+        };
+
+        // Table 4 code 13 (15m) -> stepUnits 14 (15m): p1=1 => step=1 (15m = 900s), validity 00:15
+        let r13 = resolve_grib1(reg, &make_msg(13, 1));
+        assert_eq!(r13.step_units, 14);
+        assert_eq!(r13.start_step, StepValue::Int(1));
+        assert_eq!(r13.end_step, StepValue::Int(1));
+        assert_eq!(r13.validity_date, 20260501);
+        assert_eq!(r13.validity_time, 15);
+
+        // Table 4 code 14 (30m) -> stepUnits 15 (30m): p1=1 => step=1 (30m = 1800s), validity 00:30
+        let r14 = resolve_grib1(reg, &make_msg(14, 1));
+        assert_eq!(r14.step_units, 15);
+        assert_eq!(r14.start_step, StepValue::Int(1));
+        assert_eq!(r14.end_step, StepValue::Int(1));
+        assert_eq!(r14.validity_date, 20260501);
+        assert_eq!(r14.validity_time, 30);
+
+        // Table 4 codes 15 and 254 (1s) -> stepUnits 13 (1s): p1=30 => step=30 (30s)
+        for code in [15, 254] {
+            let r_sec = resolve_grib1(reg, &make_msg(code, 30));
+            assert_eq!(r_sec.step_units, 13);
+            assert_eq!(r_sec.start_step, StepValue::Int(30));
+            assert_eq!(r_sec.end_step, StepValue::Int(30));
+            assert_eq!(r_sec.validity_date, 20260501);
+            assert_eq!(r_sec.validity_time, 0);
+
+            // Exact minute multiple still converts cleanly when representable
+            let r_min = resolve_grib1(reg, &make_msg(code, 60));
+            assert_eq!(r_min.step_units, 13);
+            assert_eq!(r_min.start_step, StepValue::Int(60));
+            assert_eq!(r_min.validity_time, 1);
+        }
     }
 }

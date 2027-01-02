@@ -2989,8 +2989,7 @@ fn eval_key<'a>(
         NativeKey::MissingValue => apply_cast_f64(meta.missing_value, spec.cast),
         NativeKey::BitmapPresent => apply_cast_int(i64::from(meta.bitmap_present), spec.cast),
         NativeKey::NumberOfMissing => {
-            let n_missing = if !meta.bitmap_present
-                && matches!(meta.drt_number, Some(2 | 3))
+            let n_missing = if matches!(meta.drt_number, Some(2 | 3))
                 && matches!(meta.missing_value_management_used, Some(1 | 2))
             {
                 if let Some((gf, file_idx)) = lazy_ctx {
@@ -6495,8 +6494,7 @@ impl GribIndex {
         }
         let meta = &self.metas[index];
         let d = submessage_meta_to_pydict(py, meta, None)?;
-        if !meta.bitmap_present
-            && matches!(meta.drt_number, Some(2 | 3))
+        if matches!(meta.drt_number, Some(2 | 3))
             && matches!(meta.missing_value_management_used, Some(1 | 2))
         {
             let file_idx = self.resolve_file_idx(index);
