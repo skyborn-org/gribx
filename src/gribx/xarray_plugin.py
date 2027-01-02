@@ -708,6 +708,7 @@ class GribxDataStore(AbstractDataStore):
         self.cf_grid_mapping = bool(cf_grid_mapping)
         self._crs_coord_names: tuple[str, ...] = ()
         self._remote_index: Any = None
+        source_kind = hypercube.classify_grib_source(filename_or_obj) if field_index is None else None
         if field_index is not None:
             _ = (cache_index, storage_options, index_url, header_probe)
             self.ds: hypercube.Dataset | None = hypercube.open_from_index(
@@ -726,7 +727,7 @@ class GribxDataStore(AbstractDataStore):
                 disambiguate_unknown=disambiguate_unknown,
                 missing_value_attr=missing_value_attr,
             )
-        elif hypercube.classify_grib_source(filename_or_obj) in hypercube.REMOTE_SOURCE_KINDS:
+        elif source_kind in hypercube.REMOTE_SOURCE_KINDS:
             from . import remote as _remote
 
             fbk = dict(filter_by_keys or {})
@@ -775,6 +776,118 @@ class GribxDataStore(AbstractDataStore):
             except BaseException:
                 self.close()
                 raise
+        elif source_kind == "fieldset":
+            _ = (storage_options, index_url, header_probe)
+            eff_cache_geo = cache_geo_coords
+            has_explicit_coords = clat is not None or clon is not None or coords is not None
+            if has_explicit_coords:
+                eff_cache_geo = False
+            read_keys_list = list(read_keys)
+            time_dims_tuple = tuple(time_dims)
+            fl = _as_fieldlist_if_loaded(filename_or_obj)
+            reused_field_index: Any = None
+            if fl is not None:
+                if not fl._entries:
+                    raise EOFError("No valid GRIB message found in empty FieldList")
+                fl._materialize_catalog_sources()
+                fl_bk: dict[str, Any] = {
+                    "filter_by_keys": dict(filter_by_keys or {}),
+                    "read_keys": read_keys_list,
+                    "ignore_keys": list(ignore_keys),
+                    "time_dims": time_dims_tuple,
+                    "extra_coords": extra_coords,
+                    "errors": errors,
+                    "prefer_local": prefer_local,
+                    "definitions_path": definitions_path,
+                }
+                if fl._can_reuse_single_index(fl_bk):
+                    reused_field_index = fl._build_single_source_field_index(fl_bk)
+            if reused_field_index is not None:
+                if has_explicit_coords:
+                    from .nearest import _resolve_unstructured_coords
+
+                    _resolve_unstructured_coords(
+                        reused_field_index.grib_index,
+                        clat=clat,
+                        clon=clon,
+                        coords=coords,
+                        fallback_source=None,
+                        prefer_local=prefer_local,
+                        definitions_path=definitions_path,
+                    )
+                self.ds = hypercube.open_from_index(
+                    reused_field_index,
+                    read_keys=read_keys_list,
+                    time_dims=time_dims_tuple,
+                    extra_coords=extra_coords,
+                    errors=errors,
+                    log=log,
+                    encode_cf=encode_cf,
+                    squeeze=squeeze,
+                    coords_as_attributes=coords_as_attributes,
+                    cache_geo_coords=eff_cache_geo,
+                    values_dtype=values_dtype,
+                    fallback=fallback,
+                    disambiguate_unknown=disambiguate_unknown,
+                    missing_value_attr=missing_value_attr,
+                )
+            else:
+                fieldset_target = fl if fl is not None else filename_or_obj
+                eff_cache_index = False if has_explicit_coords else cache_index
+                is_partial_filtered = False
+                if has_explicit_coords and grib_index is None:
+                    chunks_source = hypercube._fieldset_to_chunks(
+                        fieldset_target,
+                        definitions_path=hypercube.defs_list_or_none(definitions_path),
+                    )
+                    grib_index, is_partial_filtered = hypercube._open_grib_index_with_status(
+                        chunks_source,
+                        read_keys=read_keys_list,
+                        errors=errors,
+                        grib_errors=resolved_grib_errors,
+                        log=log,
+                        prefer_local=prefer_local,
+                        definitions_path=hypercube.defs_list_or_none(definitions_path),
+                        cache_index=eff_cache_index,
+                        filter_by_keys=filter_by_keys or None,
+                    )
+                    from .nearest import _resolve_unstructured_coords
+
+                    _resolve_unstructured_coords(
+                        grib_index,
+                        clat=clat,
+                        clon=clon,
+                        coords=coords,
+                        fallback_source=(chunks_source if filter_by_keys else None),
+                        prefer_local=prefer_local,
+                        definitions_path=definitions_path,
+                    )
+                    fieldset_target = chunks_source
+                self.ds = hypercube.open_fieldset(
+                    fieldset_target,
+                    errors=errors,
+                    grib_errors=resolved_grib_errors,
+                    log=log,
+                    indexpath=indexpath,
+                    filter_by_keys=filter_by_keys,
+                    read_keys=read_keys_list,
+                    time_dims=time_dims_tuple,
+                    extra_coords=extra_coords,
+                    ignore_keys=ignore_keys,
+                    prefer_local=prefer_local,
+                    definitions_path=definitions_path,
+                    cache_index=eff_cache_index,
+                    grib_index=grib_index,
+                    _is_partial_filtered=is_partial_filtered,
+                    encode_cf=encode_cf,
+                    squeeze=squeeze,
+                    coords_as_attributes=coords_as_attributes,
+                    cache_geo_coords=eff_cache_geo,
+                    values_dtype=values_dtype,
+                    fallback=fallback,
+                    disambiguate_unknown=disambiguate_unknown,
+                    missing_value_attr=missing_value_attr,
+                )
         else:
             eff_cache_geo = cache_geo_coords
             eff_cache_index = cache_index
@@ -1005,6 +1118,8 @@ class GribxBackendEntrypoint(BackendEntrypoint):
     )
 
     def guess_can_open(self, filename_or_obj: Any) -> bool:
+        if hypercube.is_fieldlist_or_field(filename_or_obj):
+            return True
         if isinstance(filename_or_obj, (bytes, bytearray, memoryview)):
             return _probe_buffer(filename_or_obj)
         if isinstance(filename_or_obj, io.BytesIO):
@@ -1432,6 +1547,17 @@ class _SharedRemoteCloser:
         self._closed = True
 
 
+def _as_fieldlist_if_loaded(source: Any) -> Any | None:
+    """Return ``source`` as a ``FieldList`` if it is a ``FieldList`` or single ``Field``, else ``None``."""
+    fl_cls, field_cls = hypercube.fieldlist_or_field_types()
+    if fl_cls is not None and isinstance(source, fl_cls):
+        return source
+    if field_cls is not None and isinstance(source, field_cls):
+        assert fl_cls is not None
+        return fl_cls._from_parts((source._src,), ((0, source._msg_idx),))
+    return None
+
+
 def _open_datasets_from_config(
     path: Any,
     bk: dict[str, Any],
@@ -1469,7 +1595,10 @@ def _open_datasets_from_config(
         bk_work["cache_geo_coords"] = False
 
     remote_idx: Any = None
-    is_remote = hypercube.classify_grib_source(path) in hypercube.REMOTE_SOURCE_KINDS
+    reused_root_index: hypercube.GribFieldIndex | None = None
+    open_target: Any = path
+    source_kind = hypercube.classify_grib_source(path)
+    is_remote = source_kind in hypercube.REMOTE_SOURCE_KINDS
     if is_remote:
         from . import remote as _remote
 
@@ -1485,50 +1614,82 @@ def _open_datasets_from_config(
         grib_index: Any = remote_idx
         source_spec: Any = remote_idx.source_spec
     else:
-        grib_index, is_partial_filtered = hypercube._open_grib_index_with_status(
-            path,
-            read_keys=read_keys,
-            errors=errors,
-            grib_errors=grib_errors,
-            log=log,
-            prefer_local=prefer_local,
-            definitions_path=hypercube.defs_list_or_none(definitions_path),
-            cache_index=(False if has_explicit_coords else cache_index),
-            filter_by_keys=base_fbk or None,
-        )
-        source_spec = hypercube._build_source_spec(
-            path,
-            read_keys=read_keys,
-            errors=errors,
-            grib_errors=grib_errors,
-            prefer_local=prefer_local,
-            definitions_path=definitions_path,
-            filter_by_keys=base_fbk if is_partial_filtered else None,
-        )
-
-    try:
-        if has_explicit_coords or (base_fbk and not is_remote):
-            from .nearest import _resolve_unstructured_coords
-
-            _resolve_unstructured_coords(
-                grib_index,
-                clat=clat,
-                clon=clon,
-                coords=coords,
-                fallback_source=(path if (base_fbk and not is_remote) else None),
+        if source_kind == "fieldset":
+            fl = _as_fieldlist_if_loaded(path)
+            if fl is not None:
+                if not fl._entries:
+                    return []
+                fl._materialize_catalog_sources()
+                if fl._can_reuse_single_index(bk_work):
+                    reused_root_index = fl._build_single_source_field_index(bk_work)
+                    grib_index = reused_root_index.grib_index
+            if reused_root_index is None:
+                open_target = hypercube._fieldset_to_chunks(
+                    fl if fl is not None else path,
+                    definitions_path=hypercube.defs_list_or_none(definitions_path),
+                )
+        if reused_root_index is None:
+            grib_index, is_partial_filtered = hypercube._open_grib_index_with_status(
+                open_target,
+                read_keys=read_keys,
+                errors=errors,
+                grib_errors=grib_errors,
+                log=log,
+                prefer_local=prefer_local,
+                definitions_path=hypercube.defs_list_or_none(definitions_path),
+                cache_index=(False if has_explicit_coords else cache_index),
+                filter_by_keys=base_fbk or None,
+            )
+            source_spec = hypercube._build_source_spec(
+                open_target,
+                read_keys=read_keys,
+                errors=errors,
+                grib_errors=grib_errors,
                 prefer_local=prefer_local,
                 definitions_path=definitions_path,
+                filter_by_keys=base_fbk if is_partial_filtered else None,
             )
-        index_keys = [
-            k for k in hypercube.compute_index_keys(time_dims, extra_coords, base_fbk) if k not in ignore_keys
-        ]
-        root_index = hypercube.GribFieldIndex.from_grib_index(
-            grib_index,
-            source_label,
-            index_keys,
-            filter_by_keys=base_fbk,
-            source_spec=source_spec,
-        )
+
+    try:
+        if reused_root_index is not None:
+            if has_explicit_coords:
+                from .nearest import _resolve_unstructured_coords
+
+                _resolve_unstructured_coords(
+                    grib_index,
+                    clat=clat,
+                    clon=clon,
+                    coords=coords,
+                    fallback_source=None,
+                    prefer_local=prefer_local,
+                    definitions_path=definitions_path,
+                )
+            root_index = reused_root_index
+        else:
+            if has_explicit_coords or (base_fbk and not is_remote):
+                from .nearest import _resolve_unstructured_coords
+
+                _resolve_unstructured_coords(
+                    grib_index,
+                    clat=clat,
+                    clon=clon,
+                    coords=coords,
+                    fallback_source=(open_target if (base_fbk and not is_remote) else None),
+                    prefer_local=prefer_local,
+                    definitions_path=definitions_path,
+                )
+            index_keys = [
+                k
+                for k in hypercube.compute_index_keys(time_dims, extra_coords, base_fbk)
+                if k not in ignore_keys
+            ]
+            root_index = hypercube.GribFieldIndex.from_grib_index(
+                grib_index,
+                source_label,
+                index_keys,
+                filter_by_keys=base_fbk,
+                source_spec=source_spec,
+            )
 
         raw_datasets: list[xr.Dataset] = []
         for param_id, param_index, _ in sorted(

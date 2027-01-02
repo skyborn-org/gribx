@@ -28,7 +28,9 @@ from ._defs import defs_list_or_none
 from ._source import (
     REMOTE_SOURCE_KINDS as REMOTE_SOURCE_KINDS,
     classify_grib_source as classify_grib_source,
+    fieldlist_or_field_types as fieldlist_or_field_types,
     is_byte_range_source as is_byte_range_source,
+    is_fieldlist_or_field as is_fieldlist_or_field,
     is_fsspec_open_file as is_fsspec_open_file,
     is_http_url as is_http_url,
     is_remote_source as is_remote_source,
@@ -3742,12 +3744,26 @@ def open_file(
 
 
 def _fieldset_item_to_bytes(item: Any, definitions_path: Sequence[str] | None = None) -> bytes:
-    """Convert one fieldset entry (raw GRIB bytes, message wrapper, or field dict) to GRIB bytes."""
+    """Convert one fieldset entry (raw GRIB bytes, Field/message wrapper, or field dict) to GRIB bytes."""
     if isinstance(item, (bytes, bytearray, memoryview)):
         return bytes(item)
     raw_fn = getattr(item, "raw_message_bytes", None)
     if callable(raw_fn):
-        return bytes(raw_fn())
+        raw = raw_fn()
+        if isinstance(raw, (bytes, bytearray, memoryview)):
+            return bytes(raw)
+        raise TypeError(
+            f"raw_message_bytes() on {type(item).__name__} must return bytes-like, got {type(raw).__name__}"
+        )
+    msg_fn = getattr(item, "message", None)
+    if callable(msg_fn):
+        raw = msg_fn()
+        if isinstance(raw, (bytes, bytearray, memoryview)):
+            return bytes(raw)
+        if not isinstance(item, Mapping):
+            raise TypeError(
+                f"message() on {type(item).__name__} must return bytes-like, got {type(raw).__name__}"
+            )
     if isinstance(item, Mapping):
         for raw_key in ("message", "raw", "bytes"):
             if raw_key in item and isinstance(item[raw_key], (bytes, bytearray, memoryview)):
@@ -3762,6 +3778,34 @@ def _fieldset_item_to_bytes(item: Any, definitions_path: Sequence[str] | None = 
     raise TypeError(
         f"unsupported fieldset entry {type(item).__name__}; expected GRIB bytes or Mapping with 'values'/'message'"
     )
+
+
+def _fieldset_to_chunks(
+    fieldset: Any,
+    definitions_path: Sequence[str] | None = None,
+) -> list[bytes]:
+    """Normalize a fieldset (single Field/message wrapper, Mapping, or Iterable) into GRIB byte chunks."""
+    if isinstance(fieldset, (bytes, bytearray, memoryview)):
+        raw = bytes(fieldset)
+        if not raw:
+            raise EOFError("No valid GRIB message found: '<fieldset>'")
+        return [raw]
+    if callable(getattr(fieldset, "raw_message_bytes", None)):
+        return [_fieldset_item_to_bytes(fieldset, definitions_path=definitions_path)]
+    if isinstance(fieldset, Mapping):
+        items: Iterable[Any] = fieldset.values()
+    elif isinstance(fieldset, Iterable) and not isinstance(fieldset, (str, bytes, bytearray, memoryview)):
+        items = fieldset
+    elif callable(getattr(fieldset, "message", None)):
+        return [_fieldset_item_to_bytes(fieldset, definitions_path=definitions_path)]
+    else:
+        raise TypeError(
+            f"unsupported fieldset {type(fieldset).__name__}; expected FieldList, Field, Mapping, or Iterable"
+        )
+    chunks = [_fieldset_item_to_bytes(item, definitions_path=definitions_path) for item in items]
+    if not chunks:
+        raise EOFError("No valid GRIB message found: '<fieldset>'")
+    return chunks
 
 
 def open_fieldset(
@@ -3783,11 +3827,7 @@ def open_fieldset(
     if isinstance(fieldset, (bytes, bytearray, memoryview)):
         source: Any = fieldset if isinstance(fieldset, (bytes, memoryview)) else bytes(fieldset)
     else:
-        items = fieldset.values() if isinstance(fieldset, Mapping) else fieldset
-        chunks = [_fieldset_item_to_bytes(item, definitions_path=definitions_path) for item in items]
-        if not chunks:
-            raise EOFError("No valid GRIB message found: '<fieldset>'")
-        source = chunks
+        source = _fieldset_to_chunks(fieldset, definitions_path=definitions_path)
 
     return open_file(
         source,
