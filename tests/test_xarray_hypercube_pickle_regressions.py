@@ -592,3 +592,134 @@ def test_fieldlist_single_file_filter_no_leak_and_section_grid_shapes(tmp_path: 
             assert fl_lons.shape == expected_shape
             np.testing.assert_allclose(fl_lats, ds_sec["latitude"].values, rtol=0.0, atol=0.0)
             np.testing.assert_allclose(fl_lons, ds_sec["longitude"].values, rtol=0.0, atol=0.0)
+
+
+def test_hypercube_nearest_grid_point_indices_skips_nonfinite_and_validates() -> None:
+    from gribx.hypercube import _nearest_grid_point_indices
+
+    # 1. regular_1d: skips leading NaN/Inf coords and respects jPointsAreConsecutive
+    reg_coords = {
+        "kind": "regular_1d",
+        "latitudes": np.array([np.nan, np.inf, 0.0, 10.0]),
+        "longitudes": np.array([np.nan, -np.inf, 0.0, 10.0]),
+    }
+    idx0, lat0, lon0 = _nearest_grid_point_indices(
+        reg_coords, np.array([0.1]), np.array([0.1]), j_points_are_consecutive=False
+    )
+    assert idx0.tolist() == [2 * 4 + 2]
+    assert lat0.tolist() == [0.0] and lon0.tolist() == [0.0]
+    idx1, _, _ = _nearest_grid_point_indices(
+        reg_coords, np.array([10.0]), np.array([0.1]), j_points_are_consecutive=True
+    )
+    assert idx1.tolist() == [2 * 4 + 3]
+
+    # Empty and all-non-finite regular_1d grids raise ValueError
+    with pytest.raises(ValueError, match="zero points"):
+        _nearest_grid_point_indices(
+            {"kind": "regular_1d", "latitudes": np.array([]), "longitudes": np.array([0.0])},
+            np.array([0.0]),
+            np.array([0.0]),
+        )
+    with pytest.raises(ValueError, match="zero finite"):
+        _nearest_grid_point_indices(
+            {"kind": "regular_1d", "latitudes": np.array([np.nan, np.inf]), "longitudes": np.array([0.0])},
+            np.array([0.0]),
+            np.array([0.0]),
+        )
+
+    # 2. regular_2d (SpaceView-style): skips leading NaN, Inf, and partial non-finite pairs
+    grid_2d = {
+        "kind": "regular_2d",
+        "latitudes": np.array([[np.nan, 0.0], [10.0, 20.0]]),
+        "longitudes": np.array([[np.nan, np.nan], [10.0, 20.0]]),
+    }
+    idx_2d, lat_2d, lon_2d = _nearest_grid_point_indices(grid_2d, np.array([0.1]), np.array([0.1]))
+    assert idx_2d.tolist() == [2]
+    assert lat_2d.tolist() == [10.0] and lon_2d.tolist() == [10.0]
+
+    # Multi-chunk grid where chunk 0 is all-NaN and chunk 1 contains valid finite coordinates
+    n_chunk = 262144
+    lats_mc = np.full(n_chunk + 3, np.nan, dtype=np.float64)
+    lons_mc = np.full(n_chunk + 3, np.nan, dtype=np.float64)
+    lats_mc[n_chunk : n_chunk + 3] = [np.nan, 5.0, 15.0]
+    lons_mc[n_chunk : n_chunk + 3] = [np.nan, 5.0, 15.0]
+    idx_mc, lat_mc, lon_mc = _nearest_grid_point_indices(
+        {"kind": "unstructured_1d", "latitudes": lats_mc, "longitudes": lons_mc},
+        np.array([5.1, 14.9]),
+        np.array([5.1, 14.9]),
+    )
+    assert idx_mc.tolist() == [n_chunk + 1, n_chunk + 2]
+    assert lat_mc.tolist() == [5.0, 15.0] and lon_mc.tolist() == [5.0, 15.0]
+
+    # Empty, mismatched-size, and all-non-finite 2D/irregular grids raise ValueError
+    with pytest.raises(ValueError, match="zero points"):
+        _nearest_grid_point_indices(
+            {"kind": "regular_2d", "latitudes": np.array([]), "longitudes": np.array([])},
+            np.array([0.0]),
+            np.array([0.0]),
+        )
+    with pytest.raises(ValueError, match="same size"):
+        _nearest_grid_point_indices(
+            {"kind": "regular_2d", "latitudes": np.array([0.0, 1.0]), "longitudes": np.array([0.0])},
+            np.array([0.0]),
+            np.array([0.0]),
+        )
+    with pytest.raises(ValueError, match="zero finite"):
+        _nearest_grid_point_indices(
+            {
+                "kind": "regular_2d",
+                "latitudes": np.array([np.nan, np.inf]),
+                "longitudes": np.array([np.nan, 0.0]),
+            },
+            np.array([0.0]),
+            np.array([0.0]),
+        )
+
+    # 3. Non-finite queries and mismatched query sizes raise ValueError; empty query succeeds
+    for bad_lat, bad_lon in [(np.nan, 0.0), (0.0, np.nan), (np.inf, 0.0), (0.0, -np.inf)]:
+        with pytest.raises(ValueError, match="finite"):
+            _nearest_grid_point_indices(grid_2d, np.array([bad_lat]), np.array([bad_lon]))
+    with pytest.raises(ValueError, match="same size"):
+        _nearest_grid_point_indices(grid_2d, np.array([0.0, 1.0]), np.array([0.0]))
+    e_idx, e_lat, e_lon = _nearest_grid_point_indices(grid_2d, np.array([]), np.array([]))
+    assert e_idx.size == 0 and e_lat.size == 0 and e_lon.size == 0
+
+
+def test_extract_points_space_view_and_nonfinite_query_validation() -> None:
+    # Non-finite queries fail immediately before opening the source
+    for bad_lat, bad_lon in [(float("nan"), 0.0), (0.0, float("inf")), (float("-inf"), 0.0)]:
+        with pytest.raises(ValueError, match="finite"):
+            gribx.extract_points(b"", [bad_lat], [bad_lon])
+
+    eccodes = pytest.importorskip("eccodes")
+
+    def _encode_space_view(xp: float, yp: float, base: float) -> bytes:
+        gid = eccodes.codes_grib_new_from_samples("GRIB2")
+        try:
+            eccodes.codes_set(gid, "gridType", "space_view")
+            eccodes.codes_set(gid, "Nx", 5)
+            eccodes.codes_set(gid, "Ny", 5)
+            eccodes.codes_set(gid, "latitudeOfSubSatellitePointInDegrees", 0.0)
+            eccodes.codes_set(gid, "longitudeOfSubSatellitePointInDegrees", 9.5)
+            eccodes.codes_set(gid, "dx", 3)
+            eccodes.codes_set(gid, "dy", 3)
+            eccodes.codes_set(gid, "XpInGridLengths", xp)
+            eccodes.codes_set(gid, "YpInGridLengths", yp)
+            eccodes.codes_set(gid, "NrInRadiusOfEarth", 6.6107)
+            eccodes.codes_set_values(gid, base + np.arange(25, dtype=np.float64))
+            return eccodes.codes_get_message(gid)
+        finally:
+            eccodes.codes_release(gid)
+
+    raw_sv = _encode_space_view(2.0, 2.0, 100.0)
+    ds_full = gribx.open_dataset(raw_sv)
+    assert not np.isfinite(float(ds_full["latitude"].values.ravel()[0]))
+    pt_ds = gribx.extract_points(raw_sv, [0.0], [9.5])
+    assert np.isfinite(float(pt_ds["latitude"].values[0]))
+    assert np.isfinite(float(pt_ds["longitude"].values[0]))
+    vname = next(iter(ds_full.data_vars))
+    assert float(pt_ds[vname].values[0]) == pytest.approx(float(ds_full[vname].values[2, 2]))
+
+    raw_off = _encode_space_view(100.0, 100.0, 0.0)
+    with pytest.raises(ValueError, match="zero finite"):
+        gribx.extract_points(raw_off, [0.0], [9.5])

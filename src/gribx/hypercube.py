@@ -3824,6 +3824,13 @@ def _nearest_grid_point_indices(
     ):
         raise ValueError(f"extract_points does not support grid coordinate kind {kind!r}")
 
+    q_lats = np.asarray(q_lats, dtype=np.float64).ravel()
+    q_lons = np.asarray(q_lons, dtype=np.float64).ravel()
+    if q_lats.size != q_lons.size:
+        raise ValueError(
+            f"query latitude and longitude arrays must have the same size, got {q_lats.size} and {q_lons.size}"
+        )
+
     n_q = int(q_lats.size)
     if n_q == 0:
         return (
@@ -3831,28 +3838,40 @@ def _nearest_grid_point_indices(
             np.empty(0, dtype=np.float64),
             np.empty(0, dtype=np.float64),
         )
+    if not np.all(np.isfinite(q_lats)) or not np.all(np.isfinite(q_lons)):
+        raise ValueError("query latitude and longitude values must be finite")
 
     if kind == "regular_1d":
-        grid_lats = np.asarray(gcoords["latitudes"], dtype=np.float64)
-        grid_lons = np.asarray(gcoords["longitudes"], dtype=np.float64)
+        grid_lats = np.asarray(gcoords["latitudes"], dtype=np.float64).ravel()
+        grid_lons = np.asarray(gcoords["longitudes"], dtype=np.float64).ravel()
         ny = int(grid_lats.size)
         nx = int(grid_lons.size)
+        if ny == 0 or nx == 0:
+            raise ValueError("grid has zero points")
+        finite_lats = np.isfinite(grid_lats)
+        finite_lons = np.isfinite(grid_lons)
+        if not np.any(finite_lats) or not np.any(finite_lons):
+            raise ValueError("grid has zero finite coordinates")
         j_consec = (
             bool(int(gcoords.get("jPointsAreConsecutive", 0)))
             if j_points_are_consecutive is None
             else bool(j_points_are_consecutive)
         )
-        dlon = ((grid_lons[None, :] - q_lons[:, None] + 180.0) % 360.0) - 180.0
-        i_best = np.argmin(np.abs(dlon), axis=1)
+        all_lons_finite = bool(np.all(finite_lons))
+        lons_work = grid_lons if all_lons_finite else np.where(finite_lons, grid_lons, np.nan)
+        dlon = ((lons_work[None, :] - q_lons[:, None] + 180.0) % 360.0) - 180.0
+        i_best = np.argmin(np.abs(dlon), axis=1) if all_lons_finite else np.nanargmin(np.abs(dlon), axis=1)
 
+        all_lats_finite = bool(np.all(finite_lats))
+        lats_work = grid_lats if all_lats_finite else np.where(finite_lats, grid_lats, np.nan)
         qlat_rad = np.deg2rad(q_lats)[:, None]
         qlon_rad = np.deg2rad(q_lons)[:, None]
-        glat_rad = np.deg2rad(grid_lats)[None, :]
+        glat_rad = np.deg2rad(lats_work)[None, :]
         blon_rad = np.deg2rad(grid_lons[i_best])[:, None]
         cos_dist = np.sin(glat_rad) * np.sin(qlat_rad) + np.cos(glat_rad) * np.cos(qlat_rad) * np.cos(
             blon_rad - qlon_rad
         )
-        j_best = np.argmax(cos_dist, axis=1)
+        j_best = np.argmax(cos_dist, axis=1) if all_lats_finite else np.nanargmax(cos_dist, axis=1)
         if j_consec:
             flat_indices = (i_best * ny + j_best).astype(np.int64)
         else:
@@ -3861,6 +3880,14 @@ def _nearest_grid_point_indices(
 
     grid_lats = np.asarray(gcoords["latitudes"], dtype=np.float64).ravel()
     grid_lons = np.asarray(gcoords["longitudes"], dtype=np.float64).ravel()
+    if grid_lats.size != grid_lons.size:
+        raise ValueError(
+            f"grid latitude and longitude arrays must have the same size, got {grid_lats.size} and {grid_lons.size}"
+        )
+    n_grid = int(grid_lats.size)
+    if n_grid == 0:
+        raise ValueError("grid has zero points")
+
     q_lat_r = np.deg2rad(q_lats)
     q_lon_r = np.deg2rad(q_lons)
     q_xyz = np.stack(
@@ -3872,14 +3899,26 @@ def _nearest_grid_point_indices(
         axis=1,
     )
 
-    n_grid = int(grid_lats.size)
-    best_idx = np.zeros(n_q, dtype=np.int64)
+    best_idx = np.full(n_q, -1, dtype=np.int64)
     best_dot = np.full(n_q, -2.0, dtype=np.float64)
+    found_any = False
     chunk_size = 262144
     for start in range(0, n_grid, chunk_size):
         end = min(start + chunk_size, n_grid)
-        g_lat_r = np.deg2rad(grid_lats[start:end])
-        g_lon_r = np.deg2rad(grid_lons[start:end])
+        c_lats = grid_lats[start:end]
+        c_lons = grid_lons[start:end]
+        finite = np.isfinite(c_lats) & np.isfinite(c_lons)
+        if not np.any(finite):
+            continue
+        found_any = True
+        if not np.all(finite):
+            valid_pos = np.flatnonzero(finite)
+            c_lats = c_lats[valid_pos]
+            c_lons = c_lons[valid_pos]
+        else:
+            valid_pos = None
+        g_lat_r = np.deg2rad(c_lats)
+        g_lon_r = np.deg2rad(c_lons)
         g_xyz = np.stack(
             [
                 np.cos(g_lat_r) * np.cos(g_lon_r),
@@ -3893,7 +3932,13 @@ def _nearest_grid_point_indices(
         local_val = dots[np.arange(n_q), local_best]
         improved = local_val > best_dot
         best_dot[improved] = local_val[improved]
-        best_idx[improved] = start + local_best[improved]
+        if valid_pos is not None:
+            best_idx[improved] = start + valid_pos[local_best[improved]]
+        else:
+            best_idx[improved] = start + local_best[improved]
+
+    if not found_any:
+        raise ValueError("grid has zero finite coordinates")
 
     return best_idx, grid_lats[best_idx], grid_lons[best_idx]
 
@@ -3994,6 +4039,8 @@ def extract_points(
         raise ValueError(f"lats shape {lats_arr.shape} must match lons shape {lons_arr.shape}")
     q_lats = lats_arr.ravel()
     q_lons = lons_arr.ravel()
+    if not np.all(np.isfinite(q_lats)) or not np.all(np.isfinite(q_lons)):
+        raise ValueError("query latitude and longitude values must be finite")
     n_pts = int(q_lats.size)
 
     read_keys_list = list(read_keys)
