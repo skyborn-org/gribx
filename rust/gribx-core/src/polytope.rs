@@ -11,8 +11,8 @@ use crate::decode::{
 use crate::error::DecodeError;
 use crate::grid::{
     build_grid_coordinates, build_regular_gg_1d, build_regular_ll_1d, find_gaussian_lat_start,
-    gaussian_latitudes, is_gaussian_global, is_reduced_gg_global, normalise_longitude,
-    reduced_gg_row_lat, reduced_gg_row_lon_spec, GridCoordinates, GridInfo,
+    gaussian_latitudes, is_reduced_gg_global, normalise_longitude, reduced_gg_row_lat,
+    reduced_gg_row_lon_spec, GridCoordinates, GridInfo,
 };
 use crate::header::{GribFile, SubmessageMeta};
 use crate::healpix::{build_ring_table, nested_ix_iy_latlon, wrap_lon_360, JRLL};
