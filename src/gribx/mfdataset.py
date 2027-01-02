@@ -28,18 +28,18 @@ from .hypercube import (
 )
 from .xarray_plugin import (
     _DECODE_PARAM_NAMES,
+    _GEO_DIMS,
     GribxBackendArray,
     GribxBackendEntrypoint,
     GribxDataStore,
     _apply_memory_cache,
     _decode_store_to_dataset,
     _merge_open_kwargs,
-    _prune_preferred_chunks,
+    _squeeze_non_geo_dims,
     apply_preferred_chunks,
     compute_preferred_chunks,
 )
 
-_GEO_DIMS = frozenset({"latitude", "longitude", "y", "x", "values", "points"})
 _MAX_REMOTE_OPEN_WORKERS = 8
 
 
@@ -590,6 +590,22 @@ class GribxMultiFileArray(BackendArray):
         return pieces[0] if len(pieces) == 1 else np.concatenate(pieces, axis=out_ax)
 
 
+def _coords_equal(a: np.ndarray, b: np.ndarray) -> bool:
+    if a.shape != b.shape:
+        return False
+    if np.issubdtype(a.dtype, np.floating) and np.issubdtype(b.dtype, np.floating):
+        return bool(np.array_equal(a, b, equal_nan=True))
+    return bool(np.array_equal(a, b))
+
+
+def _nonconcat_coord_names(ds: xr.Dataset, cdim: str) -> set[Hashable]:
+    return {
+        cname
+        for cname, coord in ds.coords.items()
+        if cdim not in coord.dims and (coord.ndim > 0 or cname in ds.dims)
+    }
+
+
 def _find_lazy_concat_dim(
     datasets: list[xr.Dataset],
     combine: str,
@@ -620,7 +636,7 @@ def _find_lazy_concat_dim(
                 if d not in other.coords:
                     return None
                 ov = np.asarray(other.coords[d].values)
-                if ov.shape != ref_vals.shape or not np.array_equal(ov, ref_vals):
+                if not _coords_equal(ov, ref_vals):
                     varying.append(d)
                     break
         if len(varying) != 1 or not isinstance(varying[0], str):
@@ -630,7 +646,7 @@ def _find_lazy_concat_dim(
     else:
         return None
 
-    # Validate uniform schema across ordered datasets for lazy multi-file wrapping.
+    # Validate uniform schema and non-concat coordinate equality across ordered datasets.
     ref_ds = ordered[0]
     ref_var_names = list(ref_ds.data_vars)
     if not ref_var_names:
@@ -640,9 +656,20 @@ def _find_lazy_concat_dim(
             return None
     ref_dims = {v: ref_ds._variables[v].dims for v in ref_var_names}
     ref_shapes = {v: ref_ds._variables[v].shape for v in ref_var_names}
+    ref_nonconcat_coords = _nonconcat_coord_names(ref_ds, cdim)
+    ref_coord_arrays = {
+        cname: (ref_ds.coords[cname].dims, np.asarray(ref_ds.coords[cname].values))
+        for cname in ref_nonconcat_coords
+    }
     for ds in ordered[1:]:
         if list(ds.data_vars) != ref_var_names:
             return None
+        if _nonconcat_coord_names(ds, cdim) != ref_nonconcat_coords:
+            return None
+        for cname, (ref_cdims, ref_cvals) in ref_coord_arrays.items():
+            other_coord = ds.coords[cname]
+            if other_coord.dims != ref_cdims or not _coords_equal(np.asarray(other_coord.values), ref_cvals):
+                return None
         for vname in ref_var_names:
             var = ds._variables[vname]
             if var.dims != ref_dims[vname]:
@@ -1030,10 +1057,7 @@ def open_mfdataset(
                 combined = combined_raw
 
         if user_squeeze:
-            squeeze_dims = [d for d, size in combined.sizes.items() if size == 1 and d not in _GEO_DIMS]
-            if squeeze_dims:
-                combined = combined.squeeze(dim=squeeze_dims, drop=False)
-                _prune_preferred_chunks(combined)
+            combined = _squeeze_non_geo_dims(combined)
 
         if chunks is not None:
             combined = apply_preferred_chunks(combined, chunks)

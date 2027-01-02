@@ -10,7 +10,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use numpy::{PyArray1, PyArrayMethods, PyReadonlyArray1, PyReadonlyArrayDyn};
+use numpy::{
+    PyArray1, PyArrayMethods, PyReadonlyArray1, PyReadonlyArrayDyn, PyUntypedArrayMethods,
+};
 use pyo3::buffer::PyBuffer;
 use pyo3::create_exception;
 use pyo3::exceptions::{PyIOError, PyIndexError, PyNotImplementedError, PyTypeError, PyValueError};
@@ -2987,8 +2989,7 @@ fn eval_key<'a>(
         NativeKey::MissingValue => apply_cast_f64(meta.missing_value, spec.cast),
         NativeKey::BitmapPresent => apply_cast_int(i64::from(meta.bitmap_present), spec.cast),
         NativeKey::NumberOfMissing => {
-            let n_missing = if !meta.bitmap_present
-                && matches!(meta.drt_number, Some(2 | 3))
+            let n_missing = if matches!(meta.drt_number, Some(2 | 3))
                 && matches!(meta.missing_value_management_used, Some(1 | 2))
             {
                 if let Some((gf, file_idx)) = lazy_ctx {
@@ -6493,8 +6494,7 @@ impl GribIndex {
         }
         let meta = &self.metas[index];
         let d = submessage_meta_to_pydict(py, meta, None)?;
-        if !meta.bitmap_present
-            && matches!(meta.drt_number, Some(2 | 3))
+        if matches!(meta.drt_number, Some(2 | 3))
             && matches!(meta.missing_value_management_used, Some(1 | 2))
         {
             let file_idx = self.resolve_file_idx(index);
@@ -12519,11 +12519,122 @@ enum SendValues {
     OwnedF64(Vec<f64>),
 }
 
-// SAFETY: Borrowed pointers point to Python NumPy/byte buffers pinned in `_owners`
-// outside `py.detach(...)` for the entire duration of the Rust encode call.
+// SAFETY: Borrowed pointers point to immutable Python buffers pinned by a PEP 3118
+// `Py_buffer` in `InputPins` outside `detach_scoped` / `detach_serial` for the entire
+// duration of the Rust encode call.
 unsafe impl Send for SendValues {}
-// SAFETY: Read-only slice access across Rayon worker threads while `_owners` stays pinned.
+// SAFETY: Read-only slice access across Rayon worker threads while `InputPins` stays pinned.
 unsafe impl Sync for SendValues {}
+
+#[repr(transparent)]
+struct RawPyBuffer(pyo3::ffi::Py_buffer, std::marker::PhantomPinned);
+
+pub(crate) struct InputPins<'py> {
+    py: Python<'py>,
+    pub(crate) objs: Vec<Py<PyAny>>,
+    buffers: Vec<std::pin::Pin<Box<RawPyBuffer>>>,
+}
+
+impl<'py> InputPins<'py> {
+    pub(crate) fn new(py: Python<'py>) -> Self {
+        Self {
+            py,
+            objs: Vec::new(),
+            buffers: Vec::new(),
+        }
+    }
+
+    pub(crate) fn with_capacity(py: Python<'py>, obj_cap: usize) -> Self {
+        Self {
+            py,
+            objs: Vec::with_capacity(obj_cap),
+            buffers: Vec::new(),
+        }
+    }
+
+    fn try_pin_readonly_simple_buffer(
+        &mut self,
+        obj: &Bound<'py, PyAny>,
+    ) -> Option<(*const u8, usize)> {
+        let mut buf = Box::new(RawPyBuffer(
+            pyo3::ffi::Py_buffer::new(),
+            std::marker::PhantomPinned,
+        ));
+        // SAFETY: `buf` is heap-allocated at a stable address and `obj` is valid under the GIL.
+        let rc = unsafe {
+            pyo3::ffi::PyObject_GetBuffer(
+                obj.as_ptr(),
+                std::ptr::addr_of_mut!(buf.0),
+                pyo3::ffi::PyBUF_SIMPLE,
+            )
+        };
+        if rc != 0 {
+            // Clear any Python exception raised by PyObject_GetBuffer before falling back to an owned copy.
+            drop(PyErr::fetch(self.py));
+            return None;
+        }
+        let mut pinned = Box::into_pin(buf);
+        let ptr = pinned.0.buf.cast::<u8>().cast_const();
+        let len_bytes = usize::try_from(pinned.0.len).ok();
+        let is_readonly = pinned.0.readonly != 0;
+        let valid = is_readonly && matches!(len_bytes, Some(0))
+            || (is_readonly && len_bytes.is_some() && !ptr.is_null());
+        if !valid {
+            // SAFETY: `pinned` was initialized by `PyObject_GetBuffer` and `self.py` guarantees GIL ownership.
+            unsafe {
+                let raw = std::pin::Pin::get_unchecked_mut(pinned.as_mut());
+                pyo3::ffi::PyBuffer_Release(std::ptr::addr_of_mut!(raw.0));
+            }
+            return None;
+        }
+        let len = len_bytes.unwrap_or(0);
+        self.buffers.push(pinned);
+        Some((ptr, len))
+    }
+}
+
+impl Drop for InputPins<'_> {
+    fn drop(&mut self) {
+        for pinned in &mut self.buffers {
+            // SAFETY: `InputPins<'py>` holds `Python<'py>` (`!Send + !Sync`), so `Drop` always runs
+            // while holding the GIL; each buffer was initialized once by `PyObject_GetBuffer`.
+            unsafe {
+                let raw = std::pin::Pin::get_unchecked_mut(pinned.as_mut());
+                pyo3::ffi::PyBuffer_Release(std::ptr::addr_of_mut!(raw.0));
+            }
+        }
+        self.buffers.clear();
+        self.objs.clear();
+    }
+}
+
+fn is_immutable_numpy_array(
+    py: Python<'_>,
+    mut arr_ptr: *mut numpy::npyffi::PyArrayObject,
+) -> bool {
+    for _ in 0..8 {
+        if arr_ptr.is_null() {
+            return false;
+        }
+        // SAFETY: `arr_ptr` is a valid non-null `PyArrayObject` pointer checked by `PyArray_Check` or `PyReadonlyArrayDyn`.
+        let fields = unsafe { &*numpy::npyffi::_PyArray_GET_ITEM_DATA(arr_ptr.cast_const()) };
+        if (fields.flags & numpy::npyffi::NPY_ARRAY_WRITEABLE) != 0 {
+            return false;
+        }
+        if fields.base.is_null() {
+            return true;
+        }
+        // SAFETY: `fields.base` is a non-null `PyObject` pointer under the GIL.
+        if unsafe { numpy::npyffi::PyArray_Check(py, fields.base) } != 0 {
+            arr_ptr = fields.base.cast::<numpy::npyffi::PyArrayObject>();
+            continue;
+        }
+        // SAFETY: `fields.base` is a borrowed valid `PyObject*` while `arr_ptr` is alive under the GIL.
+        let base_bound = unsafe { Bound::from_borrowed_ptr(py, fields.base) };
+        return is_immutable_pybytes_backed(py, &base_bound);
+    }
+    false
+}
 
 impl SendValues {
     #[inline]
@@ -12587,31 +12698,52 @@ impl SendBytes {
     }
 }
 
+fn extract_numpy_values<'py, T: numpy::Element + Copy>(
+    obj: &Bound<'py, PyAny>,
+    pins: &mut InputPins<'py>,
+    mk_borrowed: fn(*const T, usize) -> SendValues,
+    mk_owned: fn(Vec<T>) -> SendValues,
+) -> Option<SendValues> {
+    let arr = obj.extract::<PyReadonlyArrayDyn<'py, T>>().ok()?;
+    if arr.is_c_contiguous() {
+        if let Ok(sl) = arr.as_slice() {
+            if sl.is_empty() {
+                return Some(mk_owned(Vec::new()));
+            }
+            if is_immutable_numpy_array(pins.py, arr.as_array_ptr()) {
+                if let Some((raw_ptr, len_bytes)) = pins.try_pin_readonly_simple_buffer(obj) {
+                    if raw_ptr == sl.as_ptr().cast::<u8>() && len_bytes == std::mem::size_of_val(sl)
+                    {
+                        return Some(mk_borrowed(sl.as_ptr(), sl.len()));
+                    }
+                }
+            }
+            // Snapshot-copy writable or non-pinnable C-contiguous arrays under the GIL.
+            return Some(mk_owned(sl.to_vec()));
+        }
+    }
+    Some(mk_owned(arr.as_array().iter().copied().collect()))
+}
+
 fn extract_input_values<'py>(
     obj: &Bound<'py, PyAny>,
-    owners: &mut Vec<Py<PyAny>>,
+    pins: &mut InputPins<'py>,
 ) -> PyResult<SendValues> {
-    if let Ok(arr32) = obj.extract::<PyReadonlyArrayDyn<'py, f32>>() {
-        if let Ok(sl) = arr32.as_slice() {
-            let ptr = sl.as_ptr();
-            let len = sl.len();
-            owners.push(obj.clone().unbind());
-            return Ok(SendValues::BorrowedF32 { ptr, len });
-        }
-        return Ok(SendValues::OwnedF32(
-            arr32.as_array().iter().copied().collect(),
-        ));
+    if let Some(vals) = extract_numpy_values::<f32>(
+        obj,
+        pins,
+        |ptr, len| SendValues::BorrowedF32 { ptr, len },
+        SendValues::OwnedF32,
+    ) {
+        return Ok(vals);
     }
-    if let Ok(arr64) = obj.extract::<PyReadonlyArrayDyn<'py, f64>>() {
-        if let Ok(sl) = arr64.as_slice() {
-            let ptr = sl.as_ptr();
-            let len = sl.len();
-            owners.push(obj.clone().unbind());
-            return Ok(SendValues::BorrowedF64 { ptr, len });
-        }
-        return Ok(SendValues::OwnedF64(
-            arr64.as_array().iter().copied().collect(),
-        ));
+    if let Some(vals) = extract_numpy_values::<f64>(
+        obj,
+        pins,
+        |ptr, len| SendValues::BorrowedF64 { ptr, len },
+        SendValues::OwnedF64,
+    ) {
+        return Ok(vals);
     }
     Ok(SendValues::OwnedF64(obj.extract::<Vec<f64>>()?))
 }
@@ -12725,8 +12857,8 @@ fn encode_grib2_message_py<'py>(
             "unsupported GRIB edition {edition}, expected 1 or 2"
         )));
     }
-    let mut owners: Vec<Py<PyAny>> = Vec::with_capacity(2);
-    let send_vals = extract_input_values(values, &mut owners)?;
+    let mut pins = InputPins::with_capacity(py, 2);
+    let send_vals = extract_input_values(values, &mut pins)?;
     let overlay_reg = load_registry_with_opt_overlay(definitions_path)?;
     let reg = overlay_reg.as_ref().unwrap_or_else(|| Registry::global());
 
@@ -12734,7 +12866,7 @@ fn encode_grib2_message_py<'py>(
         let bytes = encode_grib1_bytes_helper(
             py,
             &send_vals,
-            &mut owners,
+            &mut pins.objs,
             meta.as_ref(),
             key_overrides.as_ref(),
             packing,
@@ -12744,7 +12876,7 @@ fn encode_grib2_message_py<'py>(
             template,
             reg,
         )?;
-        drop(owners);
+        drop(pins);
         let py_bytes = PyBytes::new(py, &bytes);
         if capture_jump_info {
             return Ok(PyTuple::new(py, [py_bytes.into_any(), py.None().into_bound(py)])?.into());
@@ -12753,7 +12885,7 @@ fn encode_grib2_message_py<'py>(
     }
 
     let (bytes, jump_info) = if let Some(tmpl_obj) = template {
-        let send_tmpl = extract_bytes_slice(tmpl_obj, &mut owners)?;
+        let send_tmpl = extract_bytes_slice(tmpl_obj, &mut pins.objs)?;
         let eff_meta = merge_pydicts(py, meta.as_ref(), key_overrides.as_ref())?;
         let tpl_packing = match packing {
             None | Some("template") => TemplatePacking::Inherit {
@@ -12807,7 +12939,7 @@ fn encode_grib2_message_py<'py>(
         })
         .map_err(encode_err_to_py)?
     };
-    drop(owners);
+    drop(pins);
     let py_bytes = PyBytes::new(py, &bytes);
     if capture_jump_info {
         let ji_obj = match jump_info {
@@ -12841,14 +12973,14 @@ fn encode_grib1_message_py<'py>(
     key_overrides: Option<Bound<'py, PyDict>>,
     precision: u8,
 ) -> PyResult<Bound<'py, PyBytes>> {
-    let mut owners: Vec<Py<PyAny>> = Vec::with_capacity(2);
-    let send_vals = extract_input_values(values, &mut owners)?;
+    let mut pins = InputPins::with_capacity(py, 2);
+    let send_vals = extract_input_values(values, &mut pins)?;
     let overlay_reg = load_registry_with_opt_overlay(definitions_path)?;
     let reg = overlay_reg.as_ref().unwrap_or_else(|| Registry::global());
     let bytes = encode_grib1_bytes_helper(
         py,
         &send_vals,
-        &mut owners,
+        &mut pins.objs,
         meta.as_ref(),
         key_overrides.as_ref(),
         packing,
@@ -12858,7 +12990,7 @@ fn encode_grib1_message_py<'py>(
         template,
         reg,
     )?;
-    drop(owners);
+    drop(pins);
     Ok(PyBytes::new(py, &bytes))
 }
 
@@ -12972,7 +13104,7 @@ fn write_grib2_messages<'py>(
         }
     };
 
-    let mut owners: Vec<Py<PyAny>> = Vec::new();
+    let mut pins = InputPins::new(py);
     let mut owned_jobs = Vec::new();
     let mut grib1_jobs = Vec::new();
     for item_res in messages.try_iter()? {
@@ -12986,7 +13118,7 @@ fn write_grib2_messages<'py>(
                 "each message entry must have 7, 8, or 9 items, got {tup_len}"
             )));
         }
-        let values = extract_input_values(&tup.get_item(0)?, &mut owners)?;
+        let values = extract_input_values(&tup.get_item(0)?, &mut pins)?;
         let meta_obj = tup.get_item(1)?;
         let meta_dict: Option<Bound<'_, PyDict>> = if meta_obj.is_none() {
             None
@@ -13009,7 +13141,7 @@ fn write_grib2_messages<'py>(
             let template = if tmpl_obj.is_none() {
                 None
             } else {
-                Some(extract_bytes_slice(&tmpl_obj, &mut owners)?)
+                Some(extract_bytes_slice(&tmpl_obj, &mut pins.objs)?)
             };
             (precision, template, None, 0, None)
         } else {
@@ -13031,7 +13163,7 @@ fn write_grib2_messages<'py>(
                 let template = if tmpl_obj.is_none() {
                     None
                 } else {
-                    Some(extract_bytes_slice(&tmpl_obj, &mut owners)?)
+                    Some(extract_bytes_slice(&tmpl_obj, &mut pins.objs)?)
                 };
                 let sub_idx: usize = tup.get_item(7)?.extract()?;
                 (precision, template, None, sub_idx, ko_item)
@@ -13040,7 +13172,7 @@ fn write_grib2_messages<'py>(
                 let template = if item5.is_none() {
                     None
                 } else {
-                    Some(extract_bytes_slice(&item5, &mut owners)?)
+                    Some(extract_bytes_slice(&item5, &mut pins.objs)?)
                 };
                 let row_ed: Option<u8> = tup.get_item(6)?.extract()?;
                 let sub_idx: usize = tup.get_item(7)?.extract()?;
@@ -13247,7 +13379,7 @@ fn write_grib2_messages<'py>(
         bundle_submessages,
         batches,
     )?;
-    drop(owners);
+    drop(pins);
     Ok(out)
 }
 

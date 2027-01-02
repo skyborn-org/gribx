@@ -37,7 +37,16 @@ const ERRNO_EINVAL: c_int = 22;
 const ERRNO_EIO: c_int = 5;
 
 static LIVE_ARROW_STREAM_CONTEXTS: AtomicUsize = AtomicUsize::new(0);
-static EMPTY_BYTE_SENTINEL: [u8; 1] = [0u8];
+
+#[repr(C, align(64))]
+struct AlignedEmptySentinel([u8; 64]);
+
+static EMPTY_BUFFER_SENTINEL: AlignedEmptySentinel = AlignedEmptySentinel([0u8; 64]);
+
+#[inline]
+fn empty_sentinel_ptr() -> *const c_void {
+    EMPTY_BUFFER_SENTINEL.0.as_ptr().cast::<c_void>()
+}
 
 /// Arrow C Data Interface `ArrowSchema` ABI struct.
 #[repr(C)]
@@ -762,7 +771,7 @@ unsafe extern "C" fn release_leaf_array(array: *mut FfiArrowArray) {
 #[inline]
 fn non_null_data_ptr<T>(v: &[T]) -> *const c_void {
     if v.is_empty() {
-        EMPTY_BYTE_SENTINEL.as_ptr().cast::<c_void>()
+        empty_sentinel_ptr()
     } else {
         v.as_ptr().cast::<c_void>()
     }
@@ -2130,4 +2139,80 @@ pub(crate) fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<GribArrowStream>()?;
     m.add_function(wrap_pyfunction!(arrow_live_stream_count, m)?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_aligned_empty_primitive<T>(buf: PrimitiveBuf) {
+        let ptr = buf.data_ptr();
+        assert!(!ptr.is_null());
+        assert_eq!((ptr as usize) % std::mem::align_of::<T>(), 0);
+
+        let Ok(mut arr) = build_primitive_array(buf, None, 0) else {
+            assert!(false, "build_primitive_array failed for empty buffer");
+            return;
+        };
+        assert_eq!(arr.length, 0);
+        assert_eq!(arr.n_buffers, 2);
+        // SAFETY: `arr.buffers` points to `[validity_ptr, data_ptr]` owned by `arr.private_data`.
+        let data_ptr = unsafe { *arr.buffers.add(1) };
+        assert!(!data_ptr.is_null());
+        assert_eq!((data_ptr as usize) % std::mem::align_of::<T>(), 0);
+        if let Some(release) = arr.release {
+            // SAFETY: `arr` was produced by `build_primitive_array` and has not been released yet.
+            unsafe { release(&mut arr) };
+        }
+    }
+
+    #[test]
+    fn empty_sentinel_and_buffers_respect_type_alignment() {
+        let sentinel = empty_sentinel_ptr() as usize;
+        assert_ne!(sentinel, 0);
+        assert_eq!(sentinel % 64, 0);
+
+        assert_eq!(
+            (non_null_data_ptr::<u8>(&[]) as usize) % std::mem::align_of::<u8>(),
+            0
+        );
+        assert_eq!(
+            (non_null_data_ptr::<i32>(&[]) as usize) % std::mem::align_of::<i32>(),
+            0
+        );
+        assert_eq!(
+            (non_null_data_ptr::<i64>(&[]) as usize) % std::mem::align_of::<i64>(),
+            0
+        );
+        assert_eq!(
+            (non_null_data_ptr::<f32>(&[]) as usize) % std::mem::align_of::<f32>(),
+            0
+        );
+        assert_eq!(
+            (non_null_data_ptr::<f64>(&[]) as usize) % std::mem::align_of::<f64>(),
+            0
+        );
+
+        assert_aligned_empty_primitive::<i64>(PrimitiveBuf::I64(Vec::new()));
+        assert_aligned_empty_primitive::<f32>(PrimitiveBuf::F32(Vec::new()));
+        assert_aligned_empty_primitive::<f64>(PrimitiveBuf::F64(Vec::new()));
+
+        let Ok(mut utf8_empty) = build_utf8_array(Vec::new(), Vec::new(), None, 0) else {
+            assert!(false, "build_utf8_array failed for empty offsets");
+            return;
+        };
+        assert_eq!(utf8_empty.length, 0);
+        assert_eq!(utf8_empty.n_buffers, 3);
+        // SAFETY: `utf8_empty.buffers` points to `[validity_ptr, offsets_ptr, data_ptr]`.
+        let (offsets_ptr, data_ptr) =
+            unsafe { (*utf8_empty.buffers.add(1), *utf8_empty.buffers.add(2)) };
+        assert!(!offsets_ptr.is_null());
+        assert!(!data_ptr.is_null());
+        assert_eq!((offsets_ptr as usize) % std::mem::align_of::<i32>(), 0);
+        assert_eq!((data_ptr as usize) % std::mem::align_of::<u8>(), 0);
+        if let Some(release) = utf8_empty.release {
+            // SAFETY: `utf8_empty` was produced by `build_utf8_array` and has not been released yet.
+            unsafe { release(&mut utf8_empty) };
+        }
+    }
 }

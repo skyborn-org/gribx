@@ -2373,12 +2373,11 @@ pub fn format_step_range(start: &StepValue, end: &StepValue) -> String {
 /// Lazily compute the exact missing-value count for a submessage.
 ///
 /// Returns `meta.number_of_missing` in O(1) for all formats except GRIB2 Templates `5.2`/`5.3`
-/// with `missingValueManagementUsed` in `1 | 2` and no Section 6 bitmap, where it scans Section 7
-/// in O(1) memory via [`crate::decode::grib2::count_grib2_complex_missing`].
+/// with `missingValueManagementUsed` in `1 | 2` (with or without a Section 6 bitmap), where it
+/// scans Section 7 in O(1) memory via [`crate::decode::grib2::count_grib2_complex_missing`].
 #[inline]
 pub fn exact_number_of_missing(data: &[u8], sub: &SubmessageRef, meta: &SubmessageMeta) -> usize {
-    if !meta.bitmap_present
-        && matches!(meta.drt_number, Some(2 | 3))
+    if matches!(meta.drt_number, Some(2 | 3))
         && matches!(meta.missing_value_management_used, Some(1 | 2))
     {
         crate::decode::grib2::count_grib2_complex_missing(data, sub, meta.grid.number_of_points)
@@ -4012,11 +4011,18 @@ fn eval_tier2(
                         parse_grib2_grid(sec3, 0).number_of_points
                     }
                 };
-                let n_missing = if grib2_bitmap_present(sec6) {
+                let n_missing = if matches!(grib2_missing_mgmt(sec5), Some(1 | 2)) {
+                    let n_pts = g2_n_pts();
+                    crate::decode::grib2::count_grib2_complex_missing(data, sub, n_pts)
+                        .unwrap_or_else(|_| {
+                            if grib2_bitmap_present(sec6) {
+                                grib2_number_of_missing(sec5, sec6, n_pts)
+                            } else {
+                                0
+                            }
+                        })
+                } else if grib2_bitmap_present(sec6) {
                     grib2_number_of_missing(sec5, sec6, g2_n_pts())
-                } else if matches!(grib2_missing_mgmt(sec5), Some(1 | 2)) {
-                    crate::decode::grib2::count_grib2_complex_missing(data, sub, g2_n_pts())
-                        .unwrap_or(0)
                 } else {
                     0
                 };
@@ -4363,7 +4369,14 @@ fn eval_meta_key<'a>(
         "dataRepresentationTemplateNumber" => cast_opt_int(meta.drt_number.map(i64::from), cast),
         "numberOfPoints" => cast_int(i64::try_from(g.number_of_points).unwrap_or(0), cast),
         "bitmapPresent" => cast_int(i64::from(meta.bitmap_present), cast),
-        "numberOfMissing" => cast_int(i64::try_from(meta.number_of_missing).unwrap_or(0), cast),
+        "numberOfMissing" => {
+            if matches!(meta.drt_number, Some(2 | 3))
+                && matches!(meta.missing_value_management_used, Some(1 | 2))
+            {
+                return None;
+            }
+            cast_int(i64::try_from(meta.number_of_missing).unwrap_or(0), cast)
+        }
         "numberOfCodedValues" => cast_int(
             i64::try_from(meta.number_of_coded_values).unwrap_or(0),
             cast,
@@ -6132,6 +6145,62 @@ mod tests {
         let r_post = gf2.resolve_metadata_filtered(reg, false, false, &p_post);
         assert_eq!(r_post.len(), 1);
         assert_eq!(r_post[0].index, 0);
+
+        // Conservative matches_meta alignment: complex embedded missing must not false-negative
+        assert!(p_miss2.matches_meta(&m2[0]));
+
+        // 4. GRIB2 5.2 with BOTH Section 6 bitmap (2 masked) AND 2 embedded primary missing values (6 total pts)
+        let mut s3_bmp = s3.clone();
+        s3_bmp[6..10].copy_from_slice(&6u32.to_be_bytes());
+        s3_bmp[30..34].copy_from_slice(&3u32.to_be_bytes());
+        s3_bmp[34..38].copy_from_slice(&2u32.to_be_bytes());
+        let mut s5_bmp = s5.clone();
+        s5_bmp[5..9].copy_from_slice(&4u32.to_be_bytes()); // 4 coded values
+        s5_bmp[22] = 1; // mgmt = 1 (primary only: 15 is missing)
+                        // Bitmap: 101101_00 (0xB4) -> 4 valid, 2 masked by bitmap
+        let s6_bmp = vec![0, 0, 0, 7, 6, 0, 0xB4];
+        // Coded values in Sec 7: [1, 15, 15, 2] -> 2 embedded primary missing + 2 bitmap missing = 4 total
+        let s7_bmp = vec![0, 0, 0, 8, 7, 10, 0x1F, 0xF2];
+        let tot_bmp = 16
+            + s1.len()
+            + s3_bmp.len()
+            + s4.len()
+            + s5_bmp.len()
+            + s6_bmp.len()
+            + s7_bmp.len()
+            + 4;
+        let mut g2_bmp_emb = Vec::with_capacity(tot_bmp);
+        g2_bmp_emb.extend_from_slice(b"GRIB\0\0\0\x02");
+        g2_bmp_emb.extend_from_slice(&(tot_bmp as u64).to_be_bytes());
+        g2_bmp_emb.extend_from_slice(&s1);
+        g2_bmp_emb.extend_from_slice(&s3_bmp);
+        g2_bmp_emb.extend_from_slice(&s4);
+        g2_bmp_emb.extend_from_slice(&s5_bmp);
+        g2_bmp_emb.extend_from_slice(&s6_bmp);
+        g2_bmp_emb.extend_from_slice(&s7_bmp);
+        g2_bmp_emb.extend_from_slice(b"7777");
+
+        let gf_be = GribFile::from_bytes(g2_bmp_emb);
+        let m_be = gf_be.resolve_all_meta(reg, false, false);
+        assert_eq!(
+            exact_number_of_missing(gf_be.submessage_bytes(0), &gf_be.submessages()[0], &m_be[0]),
+            4
+        );
+        let p_miss4 =
+            FilterPredicate::new(vec![FilterClause::eq_int("numberOfMissing", 4).unwrap()]);
+        assert_eq!(
+            gf_be
+                .resolve_metadata_filtered(reg, false, false, &p_miss4)
+                .len(),
+            1
+        );
+        assert_eq!(
+            gf_be
+                .resolve_metadata_filtered(reg, false, false, &p_miss2)
+                .len(),
+            0
+        );
+        assert!(p_miss4.matches_meta(&m_be[0]));
     }
 
     #[test]

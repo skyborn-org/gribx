@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,7 @@ import tracemalloc
 from typing import Any
 import urllib.error
 import urllib.parse
+import urllib.request
 
 import numpy as np
 import pytest
@@ -3121,3 +3123,400 @@ def test_probe_remote_index_sync_concurrent_and_async_parity() -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def _start_redirect_test_server(
+    routes: dict[str, tuple[int, dict[str, str], bytes]],
+) -> tuple[_QuietHTTPServer, list[dict[str, Any]], threading.Lock, str]:
+    lock = threading.Lock()
+    recorded: list[dict[str, Any]] = []
+
+    class _RedirectHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            hdrs = {k.lower(): v for k, v in self.headers.items()}
+            with lock:
+                recorded.append({"method": "GET", "path": self.path, "headers": hdrs})
+            entry = routes.get(self.path)
+            if entry is None:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            status, resp_hdrs, body = entry
+            self.send_response(status)
+            for hk, hv in resp_hdrs.items():
+                self.send_header(hk, hv)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if body:
+                self.wfile.write(body)
+
+    server = _QuietHTTPServer(("127.0.0.1", 0), _RedirectHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, recorded, lock, f"http://127.0.0.1:{server.server_address[1]}"
+
+
+def test_build_opener_blocks_non_http_handlers_and_schemes(tmp_path: Path) -> None:
+    secret_file = tmp_path / "secret.txt"
+    secret_file.write_bytes(b"LOCAL_SECRET")
+    file_uri = secret_file.as_uri()
+
+    for allow_env_proxy in (False, True):
+        opener = gribx_remote._build_opener(allow_env_proxy)
+        assert not any(
+            isinstance(
+                handler,
+                (
+                    urllib.request.FileHandler,
+                    urllib.request.FTPHandler,
+                    urllib.request.DataHandler,
+                ),
+            )
+            for handler in opener.handlers
+        )
+        for disallowed_url in (
+            file_uri,
+            "ftp://example.invalid/data.grib2",
+            "data:text/plain,secret",
+        ):
+            with pytest.raises(urllib.error.URLError):
+                opener.open(disallowed_url, timeout=2.0)
+
+
+def test_redirect_rejects_disallowed_schemes_across_clients(tmp_path: Path) -> None:
+    secret_file = tmp_path / "local_secret.txt"
+    secret_file.write_bytes(b"LOCAL_SECRET_BYTES")
+    file_uri = secret_file.as_uri()
+
+    server, _reqs, _lock, base = _start_redirect_test_server(
+        {
+            "/to-file": (302, {"Location": file_uri}, b""),
+            "/to-ftp": (307, {"Location": "ftp://example.invalid/a.grib2"}, b""),
+            "/to-data": (303, {"Location": "data:text/plain,leaked"}, b""),
+        }
+    )
+    try:
+        for allow_env_proxy in (False, True):
+            client = gribx_remote._HttpKeepAliveClient(timeout=5.0, allow_env_proxy=allow_env_proxy)
+            try:
+                for path in ("/to-file", "/to-ftp", "/to-data"):
+                    with pytest.raises(urllib.error.HTTPError):
+                        client.fetch_with_meta(f"{base}{path}", None, max_retries=0)
+                with pytest.raises(urllib.error.URLError):
+                    client.fetch_with_meta(file_uri, None, max_retries=0)
+            finally:
+                client.close()
+
+        for path in ("/to-file", "/to-ftp", "/to-data"):
+            with pytest.raises(urllib.error.HTTPError):
+                gribx_remote._fetch_http_sync_with_meta(
+                    f"{base}{path}",
+                    None,
+                    connect_timeout=5.0,
+                    read_timeout=5.0,
+                    allow_env_proxy=False,
+                    max_retries=0,
+                )
+
+        with gribx.HttpRangeSource(f"{base}/to-file") as src:
+            with pytest.raises(urllib.error.HTTPError):
+                src.read_range(0, 4)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_redirect_cross_origin_strips_auth_and_suppresses_provider() -> None:
+    sensitive_lower = {
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "x-amz-security-token",
+        "x-amz-date",
+        "x-amz-content-sha256",
+    }
+
+    routes_a: dict[str, tuple[int, dict[str, str], bytes]] = {}
+    routes_b: dict[str, tuple[int, dict[str, str], bytes]] = {}
+    server_a, reqs_a, lock_a, base_a = _start_redirect_test_server(routes_a)
+    server_b, reqs_b, lock_b, base_b = _start_redirect_test_server(routes_b)
+    try:
+        routes_a.update(
+            {
+                "/redirect-cross": (302, {"Location": f"{base_b}/target"}, b""),
+                "/bounce-start": (302, {"Location": f"{base_b}/bounce-mid"}, b""),
+                "/bounce-end": (200, {}, b"BOUNCE_OK"),
+                "/same-origin-src": (302, {"Location": f"{base_a}/same-origin-dst"}, b""),
+                "/same-origin-dst": (200, {}, b"SAME_OK"),
+            }
+        )
+        routes_b.update(
+            {
+                "/target": (200, {}, b"CROSS_OK"),
+                "/bounce-mid": (302, {"Location": f"{base_a}/bounce-end"}, b""),
+            }
+        )
+
+        provider_calls: list[str] = []
+
+        def _header_provider(_method: str, target_url: str, _base_headers: dict[str, str]) -> dict[str, str]:
+            provider_calls.append(target_url)
+            return {
+                "Authorization": "Bearer top-secret-token",
+                "Proxy-Authorization": "Basic cHJveHk6c2VjcmV0",
+                "Cookie": "session=secret-cookie",
+                "X-Amz-Security-Token": "sts-token-123",
+                "X-Amz-Date": "20250101T000000Z",
+                "X-Amz-Content-Sha256": "UNSIGNED-PAYLOAD",
+            }
+
+        for allow_env_proxy in (False, True):
+            client = gribx_remote._HttpKeepAliveClient(
+                timeout=5.0,
+                allow_env_proxy=allow_env_proxy,
+                header_provider=_header_provider,
+            )
+            try:
+                # 1. Cross-origin redirect strips sensitive headers and suppresses provider.
+                provider_calls.clear()
+                with lock_a:
+                    reqs_a.clear()
+                with lock_b:
+                    reqs_b.clear()
+                body, status, _ = client.fetch_with_meta(f"{base_a}/redirect-cross", None, max_retries=0)
+                assert status == 200 and body == b"CROSS_OK"
+                assert provider_calls == [f"{base_a}/redirect-cross"]
+                with lock_a:
+                    assert sensitive_lower <= set(reqs_a[0]["headers"])
+                with lock_b:
+                    assert len(reqs_b) == 1
+                    assert not (sensitive_lower & set(reqs_b[0]["headers"]))
+
+                # 2. Multi-hop bounce back to original origin keeps auth permanently suppressed.
+                provider_calls.clear()
+                with lock_a:
+                    reqs_a.clear()
+                with lock_b:
+                    reqs_b.clear()
+                body_b, status_b, _ = client.fetch_with_meta(f"{base_a}/bounce-start", None, max_retries=0)
+                assert status_b == 200 and body_b == b"BOUNCE_OK"
+                assert provider_calls == [f"{base_a}/bounce-start"]
+                with lock_b:
+                    assert len(reqs_b) == 1
+                    assert not (sensitive_lower & set(reqs_b[0]["headers"]))
+                with lock_a:
+                    end_reqs = [r for r in reqs_a if r["path"] == "/bounce-end"]
+                    assert len(end_reqs) == 1
+                    assert not (sensitive_lower & set(end_reqs[0]["headers"]))
+
+                # 3. Same-origin redirect preserves header_provider and auth headers.
+                provider_calls.clear()
+                with lock_a:
+                    reqs_a.clear()
+                body_s, status_s, _ = client.fetch_with_meta(f"{base_a}/same-origin-src", None, max_retries=0)
+                assert status_s == 200 and body_s == b"SAME_OK"
+                assert provider_calls == [
+                    f"{base_a}/same-origin-src",
+                    f"{base_a}/same-origin-dst",
+                ]
+                with lock_a:
+                    dst_reqs = [r for r in reqs_a if r["path"] == "/same-origin-dst"]
+                    assert len(dst_reqs) == 1
+                    assert sensitive_lower <= set(dst_reqs[0]["headers"])
+            finally:
+                client.close()
+
+        # 4. Pooled HttpRangeSource suppresses auth on redirected request without corrupting pool.
+        provider_calls.clear()
+        with lock_a:
+            reqs_a.clear()
+        with lock_b:
+            reqs_b.clear()
+        with gribx.HttpRangeSource(
+            f"{base_a}/redirect-cross",
+            header_provider=_header_provider,
+            max_concurrency=1,
+        ) as src:
+            assert src.read_range(0, 8) == b"CROSS_OK"
+        with lock_b:
+            assert len(reqs_b) == 1
+            assert not (sensitive_lower & set(reqs_b[0]["headers"]))
+    finally:
+        server_a.shutdown()
+        server_a.server_close()
+        server_b.shutdown()
+        server_b.server_close()
+
+
+def test_redirect_https_to_http_downgrade_and_s3_regional_preserves_auth(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sensitive_lower = {
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "x-amz-security-token",
+        "x-amz-date",
+        "x-amz-content-sha256",
+    }
+
+    class _FakeResp(io.BytesIO):
+        def __init__(self, status: int, reason: str, headers_dict: dict[str, str], body: bytes) -> None:
+            super().__init__(body)
+            self.status = status
+            self.code = status
+            self.reason = reason
+            self.headers = http.client.HTTPMessage()
+            for k, v in headers_dict.items():
+                self.headers[k] = v
+            self._headers_list = list(headers_dict.items())
+            self.will_close = False
+            self.msg = reason
+            self.version = 11
+
+        def getheaders(self) -> list[tuple[str, str]]:
+            return list(self._headers_list)
+
+        def info(self) -> http.client.HTTPMessage:
+            return self.headers
+
+        def getcode(self) -> int:
+            return self.status
+
+        def geturl(self) -> str:
+            return str(getattr(self, "url", ""))
+
+        def isclosed(self) -> bool:
+            return self.closed
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            self.close()
+
+    recorded: list[tuple[str, str, str, dict[str, str]]] = []
+
+    def _make_conn_cls(scheme: str) -> type:
+        class _FakeConn:
+            debuglevel = 0
+            _http_vsn = 11
+
+            def __init__(self, host: str, timeout: float = 10.0, **_kwargs: Any) -> None:
+                self.host = host
+                self.timeout = timeout
+                self.sock = None
+                self._last_path = "/"
+
+            def set_debuglevel(self, _level: int) -> None:
+                return
+
+            def request(
+                self,
+                method: str,
+                path: str,
+                _body: Any = None,
+                headers: dict[str, str] | None = None,
+                **_kwargs: Any,
+            ) -> None:
+                self._last_path = path
+                hdrs = {k.lower(): v for k, v in (headers or {}).items()}
+                recorded.append((scheme, self.host, path, hdrs))
+
+            def getresponse(self) -> _FakeResp:
+                if scheme == "https" and self._last_path == "/downgrade":
+                    return _FakeResp(302, "Found", {"Location": "http://auth.example/downgraded"}, b"")
+                if scheme == "http" and self._last_path == "/downgraded":
+                    return _FakeResp(200, "OK", {"Content-Length": "10"}, b"DOWNGRADED")
+                if scheme == "https" and self._last_path == "/same-origin":
+                    return _FakeResp(302, "Found", {"Location": "https://AUTH.EXAMPLE:443/same-target"}, b"")
+                if scheme == "https" and self._last_path == "/same-target":
+                    return _FakeResp(200, "OK", {"Content-Length": "7"}, b"SAME443")
+                if scheme == "https" and self.host == "mybucket.s3.amazonaws.com":
+                    return _FakeResp(301, "Moved Permanently", {"x-amz-bucket-region": "eu-central-1"}, b"")
+                if scheme == "https" and self.host == "mybucket.s3.eu-central-1.amazonaws.com":
+                    return _FakeResp(200, "OK", {"Content-Length": "5"}, b"S3_OK")
+                return _FakeResp(404, "Not Found", {"Content-Length": "0"}, b"")
+
+            def close(self) -> None:
+                return
+
+        return _FakeConn
+
+    monkeypatch.setattr(http.client, "HTTPSConnection", _make_conn_cls("https"))
+    monkeypatch.setattr(http.client, "HTTPConnection", _make_conn_cls("http"))
+
+    provider_calls: list[str] = []
+
+    def _header_provider(_method: str, target_url: str, _base_headers: dict[str, str]) -> dict[str, str]:
+        provider_calls.append(target_url)
+        return {
+            "Authorization": "Bearer https-only-secret",
+            "Proxy-Authorization": "Basic cHJveHk6c2VjcmV0",
+            "Cookie": "sid=https-only",
+            "X-Amz-Security-Token": "tok-https",
+            "X-Amz-Date": "20250101T000000Z",
+            "X-Amz-Content-Sha256": "UNSIGNED-PAYLOAD",
+        }
+
+    for allow_env_proxy in (False, True):
+        client = gribx_remote._HttpKeepAliveClient(
+            timeout=5.0,
+            allow_env_proxy=allow_env_proxy,
+            header_provider=_header_provider,
+        )
+        try:
+            # 1. https -> http scheme downgrade strips all sensitive headers and suppresses provider.
+            recorded.clear()
+            provider_calls.clear()
+            body, status, _ = client.fetch_with_meta("https://auth.example/downgrade", None, max_retries=0)
+            assert status == 200 and body == b"DOWNGRADED"
+            assert provider_calls == ["https://auth.example/downgrade"]
+            assert len(recorded) == 2
+            assert recorded[0][0] == "https" and sensitive_lower <= set(recorded[0][3])
+            assert recorded[1][0] == "http" and recorded[1][2] == "/downgraded"
+            assert not (sensitive_lower & set(recorded[1][3]))
+
+            # 2. Same-origin https -> https (uppercase host + explicit :443) preserves auth.
+            recorded.clear()
+            provider_calls.clear()
+            body_same, status_same, _ = client.fetch_with_meta(
+                "https://auth.example/same-origin", None, max_retries=0
+            )
+            assert status_same == 200 and body_same == b"SAME443"
+            assert provider_calls == [
+                "https://auth.example/same-origin",
+                "https://AUTH.EXAMPLE:443/same-target",
+            ]
+            assert len(recorded) == 2
+            assert sensitive_lower <= set(recorded[1][3])
+        finally:
+            client.close()
+
+        # 3. Legitimate S3 https regional 301 rewrite preserves SigV4 provider and re-signs region.
+        recorded.clear()
+        s3_client = gribx_remote._HttpKeepAliveClient(
+            timeout=5.0,
+            allow_env_proxy=allow_env_proxy,
+            header_provider=gribx_remote._make_sigv4_header_provider(
+                {
+                    "access_key_id": "AKIA_TEST",
+                    "secret_access_key": "SECRET_TEST",
+                    "session_token": "TOK_TEST",
+                }
+            ),
+        )
+        try:
+            s3_body, s3_status, _ = s3_client.fetch_with_meta("s3://mybucket/obj.grib2", None, max_retries=0)
+            assert s3_status == 200 and s3_body == b"S3_OK"
+            assert len(recorded) == 2
+            assert recorded[0][1] == "mybucket.s3.amazonaws.com"
+            assert recorded[1][1] == "mybucket.s3.eu-central-1.amazonaws.com"
+            assert "/eu-central-1/s3/aws4_request" in recorded[1][3]["authorization"]
+            assert recorded[1][3]["x-amz-security-token"] == "TOK_TEST"
+        finally:
+            s3_client.close()

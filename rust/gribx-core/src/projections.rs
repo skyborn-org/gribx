@@ -12,7 +12,7 @@ use std::f64::consts::{FRAC_PI_2, PI};
 
 use crate::bitstream::{f32_be, signed4, u16_be, u24_be, u32_be, u32_opt};
 use crate::error::{DecodeError, EncodeError};
-use crate::grid::gaussian_latitudes;
+use crate::grid::{gaussian_latitudes, is_gaussian_global, reduced_gg_row_lon_spec};
 
 const DEG2RAD: f64 = PI / 180.0;
 const RAD2DEG: f64 = 180.0 / PI;
@@ -2380,16 +2380,41 @@ impl StretchedRotatedGrid {
         // When south_pole is antipodal to stretching_pole (ARPEGE / Courtier-Geleyn 1988),
         // (R_p o S_c o R_p^-1) o R_p automatically collapses to R_p o S_c without double rotation.
         if let Some(ref pl) = self.pl {
+            let i_neg = self.scanning.i_scans_negatively;
+            let lon_f = normalise_lon_deg(self.lon_first);
+            let lon_l = normalise_lon_deg(self.lon_last);
+            let is_global = if let Some(trunc) = self.n.filter(|_| self.kind.is_gaussian()) {
+                let full_lats = gaussian_latitudes(trunc as usize)?;
+                let (lat_n, lat_s) = if self.scanning.j_scans_positively {
+                    (self.lat_last, self.lat_first)
+                } else {
+                    (self.lat_first, self.lat_last)
+                };
+                let max_pl = pl.iter().copied().max().unwrap_or(0);
+                let ang_prec = 1.0 / 1_000_000.0;
+                (is_gaussian_global(lat_n, lat_s, lon_f, lon_l, max_pl, &full_lats, ang_prec)
+                    || (i_neg
+                        && is_gaussian_global(
+                            lat_n, lat_s, lon_l, lon_f, max_pl, &full_lats, ang_prec,
+                        )))
+                    && pl.len() <= full_lats.len()
+            } else {
+                true
+            };
             let total: usize = pl.iter().map(|&v| v as usize).sum();
             let mut lats = Vec::with_capacity(total);
             let mut lons = Vec::with_capacity(total);
             for (j, &row_len) in pl.iter().enumerate() {
+                if row_len == 0 {
+                    continue;
+                }
                 let lat_j = lats_1d.get(j).copied().unwrap_or(0.0);
                 let (sin_lj, cos_lj) = (lat_j * DEG2RAD).sin_cos();
-                let rc = row_len as usize;
-                let dlon = 360.0 / (row_len as f64);
-                for i in 0..rc {
-                    let lon_i = (i as f64) * dlon;
+                let (rc, olon_first, dlon) =
+                    reduced_gg_row_lon_spec(row_len, is_global, lon_f, lon_l, i_neg);
+                for i_scan in 0..rc {
+                    let i_logical = if i_neg { rc - 1 - i_scan } else { i_scan };
+                    let lon_i = normalise_lon_deg(olon_first + (i_logical as f64) * dlon);
                     let (rlat, rlon) = match rot_mat {
                         Some(rm) => {
                             let (s_lon, c_lon) = (lon_i * DEG2RAD).sin_cos();
@@ -3219,6 +3244,31 @@ mod tests {
         let (rlats, rlons) = rgg_parsed.latlons().unwrap();
         assert_eq!(rlats.len(), 24);
         assert_eq!(rlons.len(), 24);
+
+        // Verify StretchedRotatedGrid with pl respects j_scans_positively + i_scans_negatively
+        let mut rgg_sn_ew = rgg.clone();
+        rgg_sn_ew.kind = StretchedRotatedKind::RotatedGg;
+        rgg_sn_ew.stretching_factor = 1.0;
+        rgg_sn_ew.lat_south_pole = -90.0;
+        rgg_sn_ew.lon_south_pole = 0.0;
+        rgg_sn_ew.angle_of_rotation = 0.0;
+        rgg_sn_ew.lat_first = -59.444408;
+        rgg_sn_ew.lat_last = 59.444408;
+        rgg_sn_ew.lon_first = 315.0;
+        rgg_sn_ew.lon_last = 0.0;
+        rgg_sn_ew.scanning = ScanningMode {
+            i_scans_negatively: true,
+            j_scans_positively: true,
+            j_points_are_consecutive: false,
+            alternative_row_scanning: false,
+            uv_relative_to_grid: false,
+        };
+        let (sn_lats, sn_lons) = rgg_sn_ew.latlons().unwrap();
+        assert_eq!(sn_lats.len(), 24);
+        assert!((sn_lats[0] - (-59.444408)).abs() < 1e-4);
+        assert!((sn_lats[23] - 59.444408).abs() < 1e-4);
+        assert!((sn_lons[0] - 270.0).abs() < 1e-9);
+        assert!((sn_lons[3] - 0.0).abs() < 1e-9);
         // Also check kind=StretchedLl (3.2) unified dispatch
         rgg.kind = StretchedRotatedKind::StretchedLl;
         rgg.ni = Some(4);
