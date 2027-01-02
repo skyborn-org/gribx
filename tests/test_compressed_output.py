@@ -748,3 +748,15 @@ def test_jump_info_sidecar_atomic_temp_creation_cleanup_and_concurrency(
             f.result()
     assert not [p for p in nested_dir.iterdir() if ".tmp." in p.name]
     assert gribx.JumpInfo.sidecar_from_json(sidecar.read_text(encoding="utf-8"))
+
+    # 4. JumpInfo.save (Rust atomic_write_string) also creates missing dirs & cleans unique temp files
+    ji0 = ji_list[0]
+    rs_dir = tmp_path / "rs_nested" / "sub"
+    rs_out = rs_dir / "single.json"
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        futs = [ex.submit(ji0.save, rs_out) for _ in range(12)]
+        for f in futs:
+            f.result()
+    assert rs_out.exists()
+    assert not [p for p in rs_dir.iterdir() if ".tmp." in p.name]
+    assert gribx.JumpInfo.from_json(rs_out.read_text(encoding="utf-8")).msg_index == ji0.msg_index

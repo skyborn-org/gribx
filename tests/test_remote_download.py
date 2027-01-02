@@ -3620,11 +3620,15 @@ def test_http_keepalive_userinfo_url_and_fixed_stride_probe_eof(monkeypatch: pyt
     # Fixed-stride n_slots <= max_probe_messages raises ValueError (sync & async) on EOF or oversized msg
     stride = len(msg) + 64
     padded0 = msg + (b"\x00" * 64)
-    truncated_blob = padded0 + (b"\x00" * len(msg)) + (b"\x00" * 64)
+    trunc_total_len = 2 * stride
 
     def _sync_trunc_fetch(rng: tuple[int, int]) -> bytes:
         s, e = rng
-        return truncated_blob[s : e + 1]
+        if s == stride and e == stride + 3:
+            return b"GRIB"
+        if s >= stride:
+            return b""
+        return padded0[s : e + 1]
 
     async def _async_trunc_fetch(rng: tuple[int, int]) -> bytes:
         return _sync_trunc_fetch(rng)
@@ -3636,7 +3640,7 @@ def test_http_keepalive_userinfo_url_and_fixed_stride_probe_eof(monkeypatch: pyt
             probe_bytes=max(256, len(msg)),
             max_probe_messages=8,
             fetch_obj_range=_sync_trunc_fetch,
-            get_total_bytes=lambda: len(truncated_blob),
+            get_total_bytes=lambda: trunc_total_len,
             prefer_local=False,
             defs_list=None,
         )
@@ -3649,7 +3653,7 @@ def test_http_keepalive_userinfo_url_and_fixed_stride_probe_eof(monkeypatch: pyt
                 probe_bytes=max(256, len(msg)),
                 max_probe_messages=8,
                 fetch_obj_range=_async_trunc_fetch,
-                get_total_bytes=lambda: len(truncated_blob),
+                get_total_bytes=lambda: trunc_total_len,
                 prefer_local=False,
                 defs_list=None,
             )

@@ -1214,13 +1214,34 @@ def test_plan_dataset_chunks_does_not_double_divide_per_worker_budget() -> None:
     assert plan["per_worker_budget_bytes"] == 100_000_000
     assert plan["budget_bytes"] == 100_000_000
 
-    b_none, _ = planner._resolve_per_worker_chunk_budget(1000, 10_000, 2, num_workers=None, budget=plan)
-    b_four, _ = planner._resolve_per_worker_chunk_budget(1000, 10_000, 2, num_workers=4, budget=plan)
+    b_none, _ = planner._resolve_per_worker_chunk_budget(
+        total_messages=1000,
+        geo_points=10_000,
+        itemsize=2,
+        max_mem_bytes=None,
+        num_workers=None,
+        budget=plan,
+    )
+    b_four, _ = planner._resolve_per_worker_chunk_budget(
+        total_messages=1000,
+        geo_points=10_000,
+        itemsize=2,
+        max_mem_bytes=None,
+        num_workers=4,
+        budget=plan,
+    )
     assert b_none == b_four
     assert gribx.plan_dataset_chunks(dims, shape, geo_ndim=2, itemsize=2, budget=plan, num_workers=4) == (
         gribx.plan_dataset_chunks(dims, shape, geo_ndim=2, itemsize=2, budget=plan)
     )
 
     # Explicit worker-count change (num_workers=8 != plan["num_workers"]=4) scales total 400MB -> 50MB
-    b_eight, _ = planner._resolve_per_worker_chunk_budget(1000, 10_000, 2, num_workers=8, budget=plan)
+    b_eight, _ = planner._resolve_per_worker_chunk_budget(
+        total_messages=1000,
+        geo_points=10_000,
+        itemsize=2,
+        max_mem_bytes=None,
+        num_workers=8,
+        budget=plan,
+    )
     assert b_eight == min(50_000_000, int(plan["wavefront_bytes"]))
