@@ -1086,6 +1086,8 @@ def test_open_mfdataset_falls_back_on_nonconcat_coord_mismatches(tmp_path: Path)
         gribx.open_dataset(p_ns, backend_kwargs={"squeeze": False}) as d_ns,
         gribx.open_dataset(p_sn, backend_kwargs={"squeeze": False}) as d_sn,
     ):
+        assert mf_mod._unwrap_gribx_ondisk_array(d_ns._variables["t"]._data) is not None
+        assert mf_mod._unwrap_gribx_ondisk_array(d_sn._variables["t"]._data) is not None
         assert mf_mod._find_lazy_concat_dim([d_ns, d_sn], "by_coords", None) is None
         ref_lat = xr.combine_by_coords([d_ns, d_sn], combine_attrs="override", join="outer")
 
@@ -1119,30 +1121,33 @@ def test_open_mfdataset_falls_back_on_nonconcat_coord_mismatches(tmp_path: Path)
     p_lvl0 = tmp_path / "lvl_0.grib2"
     p_lvl1 = tmp_path / "lvl_1.grib2"
     p_disjoint = tmp_path / "lvl_disjoint.grib2"
-    _write_levels(p_lvl0, 0, [(500, 100.0), (850, 200.0)])
+    _write_levels(p_lvl0, 0, [(850, 100.0), (500, 200.0)])
     _write_levels(p_lvl1, 600, [(500, 110.0), (850, 210.0)])
     _write_levels(p_disjoint, 600, [(200, 300.0), (1000, 400.0)])
 
-    def _flip_first_hour_levels(ds: xr.Dataset) -> xr.Dataset:
+    def _assign_swapped_levels(ds: xr.Dataset) -> xr.Dataset:
         if int(ds["time"].dt.hour.item()) == 0:
-            return ds.sortby("isobaricInhPa")
+            # Preserve live GribxOnDiskArray backing while reversing coordinate order to [500, 850].
+            return ds.assign_coords(isobaricInhPa=np.array([500.0, 850.0], dtype=np.float64))
         return ds
 
     with (
         gribx.open_dataset(p_lvl0, backend_kwargs={"squeeze": False}) as d_l0,
         gribx.open_dataset(p_lvl1, backend_kwargs={"squeeze": False}) as d_l1,
     ):
-        d_l0_flipped = _flip_first_hour_levels(d_l0)
-        assert mf_mod._find_lazy_concat_dim([d_l0_flipped, d_l1], "concat", "time") is None
-        assert mf_mod._find_lazy_concat_dim([d_l0_flipped, d_l1], "nested", "time") is None
-        ref_swapped = xr.concat([d_l0_flipped, d_l1], dim="time", combine_attrs="override", join="outer")
+        d_l0_swapped = _assign_swapped_levels(d_l0)
+        assert mf_mod._unwrap_gribx_ondisk_array(d_l0_swapped._variables["t"]._data) is not None
+        assert mf_mod._unwrap_gribx_ondisk_array(d_l1._variables["t"]._data) is not None
+        assert mf_mod._find_lazy_concat_dim([d_l0_swapped, d_l1], "concat", "time") is None
+        assert mf_mod._find_lazy_concat_dim([d_l0_swapped, d_l1], "nested", "time") is None
+        ref_swapped = xr.concat([d_l0_swapped, d_l1], dim="time", combine_attrs="override", join="outer")
 
     for combine_mode in ("concat", "nested"):
         with gribx.open_mfdataset(
             [p_lvl0, p_lvl1],
             combine=combine_mode,
             concat_dim="time",
-            preprocess=_flip_first_hour_levels,
+            preprocess=_assign_swapped_levels,
         ) as mf_swapped:
             np.testing.assert_array_equal(
                 mf_swapped["isobaricInhPa"].values, ref_swapped["isobaricInhPa"].values
@@ -1162,6 +1167,8 @@ def test_open_mfdataset_falls_back_on_nonconcat_coord_mismatches(tmp_path: Path)
         gribx.open_dataset(p_lvl0, backend_kwargs={"squeeze": False}) as d_l0,
         gribx.open_dataset(p_disjoint, backend_kwargs={"squeeze": False}) as d_dj,
     ):
+        assert mf_mod._unwrap_gribx_ondisk_array(d_l0._variables["t"]._data) is not None
+        assert mf_mod._unwrap_gribx_ondisk_array(d_dj._variables["t"]._data) is not None
         assert mf_mod._find_lazy_concat_dim([d_l0, d_dj], "concat", "time") is None
         assert mf_mod._find_lazy_concat_dim([d_l0, d_dj], "nested", "time") is None
         ref_disjoint = xr.concat([d_l0, d_dj], dim="time", combine_attrs="override", join="outer")
