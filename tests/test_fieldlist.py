@@ -2149,6 +2149,12 @@ def test_fieldlist_single_source_mixed_1d_and_2d_alt_scan_flatten(tmp_path: Path
             self.calls.append((list(indices), bool(kwargs.get("apply_alternative_row_scan"))))
             return self._inner.decode_batch(indices, **kwargs)
 
+        def raw_message_bytes(self, idx: int) -> bytes:
+            return self._inner.raw_message_bytes(idx)
+
+        def sub_index(self, idx: int) -> int:
+            return self._inner.sub_index(idx)
+
     # Test both [1D, 2D] and [2D, 1D] orders in single GRIB2 files
     for order_name, payloads, expected_rows in (
         ("1d_then_2d", [m1d_a, m2d_a], [v1d_a, v2d_a]),
