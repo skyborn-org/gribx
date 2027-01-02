@@ -2206,8 +2206,8 @@ class FieldList(Sequence[Field]):
             if (
                 lat_i.shape != lat0.shape
                 or lon_i.shape != lon0.shape
-                or not np.allclose(lat_i, lat0, atol=1e-6, equal_nan=True)
-                or not np.allclose(lon_i, lon0, atol=1e-6, equal_nan=True)
+                or not np.allclose(lat_i, lat0, rtol=0.0, atol=1e-6, equal_nan=True)
+                or not np.allclose(lon_i, lon0, rtol=0.0, atol=1e-6, equal_nan=True)
             ):
                 raise ValueError(
                     f"FieldList.{method}() requires a uniform grid across all fields; "

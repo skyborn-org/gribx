@@ -1207,6 +1207,39 @@ def test_fieldlist_latlons_and_data_uniform_and_heterogeneous_grids(tmp_path: Pa
     with pytest.raises(ValueError, match=r"heterogeneous grid coordinates.*\.sel\(\.\.\.\)"):
         mixed_coords.data()
 
+    # Sub-rtol longitude drift (0.0005 deg) near 180 deg must still fail the 1e-6 deg tolerance
+    lon180_base_raw = gribx.encode_grib2_message(
+        np.ones((5, 8), dtype=np.float64).ravel(),
+        {
+            **_make_grid(8, 5, lat0=40.0, lon0=180.0),
+            "shortName": "t",
+            "typeOfLevel": "surface",
+            "level": 0,
+            "dataDate": 20240701,
+            "dataTime": 0,
+            "startStep": 0,
+            "endStep": 0,
+        },
+    )
+    lon180_drift_raw = gribx.encode_grib2_message(
+        np.ones((5, 8), dtype=np.float64).ravel(),
+        {
+            **_make_grid(8, 5, lat0=40.0, lon0=180.0005),
+            "shortName": "t",
+            "typeOfLevel": "surface",
+            "level": 0,
+            "dataDate": 20240702,
+            "dataTime": 0,
+            "startStep": 0,
+            "endStep": 0,
+        },
+    )
+    drifted_lon = gribx.open_fieldlist(lon180_base_raw) + gribx.open_fieldlist(lon180_drift_raw)
+    with pytest.raises(ValueError, match=r"heterogeneous grid coordinates.*\.sel\(\.\.\.\)"):
+        drifted_lon.latlons()
+    with pytest.raises(ValueError, match=r"heterogeneous grid coordinates.*\.sel\(\.\.\.\)"):
+        drifted_lon.data()
+
 
 def test_fieldlist_to_datatree_single_multi_empty_and_missing_datatree(
     tmp_path: Path,
