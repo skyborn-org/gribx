@@ -2217,6 +2217,7 @@ mod tests {
         });
         let sub = crate::header::SubmessageRef {
             edition: 2,
+            discipline: 0,
             msg_offset: 0,
             msg_len: msg.len(),
             sub_index: 0,

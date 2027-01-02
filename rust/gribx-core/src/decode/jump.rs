@@ -6226,13 +6226,17 @@ for v in vals:
                 j_scans_positively: false,
                 j_points_are_consecutive: false,
                 alternative_row_scanning: false,
+                uv_relative_to_grid: false,
             },
             ..Grib2EncodeSpec::default()
         };
         let mut msg = encode_grib2_message(
             InputValues::F64(&[1.0, 2.0, 3.0, 4.0]),
             &spec,
-            PackingSpec::Simple { bits_per_value: 16 },
+            PackingSpec::Simple {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+            },
         )
         .unwrap();
         let gf = GribFile::from_bytes(msg.clone());
