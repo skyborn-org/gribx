@@ -2149,10 +2149,6 @@ class FieldList(Sequence[Field]):
                 )
             field_shape = shapes[0]
 
-        alt_scan = (
-            (len(shapes[0]) == 2) if apply_alternative_row_scan is None else bool(apply_alternative_row_scan)
-        )
-
         self._materialize_catalog_sources()
 
         missing_f = float(missing_value)
@@ -2173,12 +2169,26 @@ class FieldList(Sequence[Field]):
                 decoded = decoded.astype(np_dt, copy=False)
             return decoded.reshape((count,) + field_shape)
 
-        # Fast path: single non-catalog source with homogeneous shape decodes straight into one buffer.
-        if len(self._sources) == 1 and not self._sources[0].is_catalog_lazy:
+        # Fast path: single non-catalog source with uniform alt_scan decodes straight into one buffer;
+        # mixed 1D/2D grids under flatten=True fall through to the grouped decode+scatter path below.
+        if (
+            len(self._sources) == 1
+            and not self._sources[0].is_catalog_lazy
+            and (
+                apply_alternative_row_scan is not None
+                or not flatten
+                or len({len(sh) == 2 for sh in shapes}) == 1
+            )
+        ):
             idx = self._sources[0].index
             assert idx is not None
+            entry_alt = (
+                (len(shapes[0]) == 2)
+                if apply_alternative_row_scan is None
+                else bool(apply_alternative_row_scan)
+            )
             msg_indices = [m for _, m in self._entries]
-            return _decode_and_shape(idx.decode_batch, msg_indices, n, alt_scan)
+            return _decode_and_shape(idx.decode_batch, msg_indices, n, entry_alt)
 
         try:
             from . import _gribx_rs
@@ -2694,8 +2704,8 @@ class FieldList(Sequence[Field]):
     ) -> list[Any]:
         """Build merged ``xr.Dataset`` list reusing this single-source ``GribIndex``."""
         from .xarray_plugin import (
-            _prune_preferred_chunks,
             _raw_open_datasets_from_index,
+            _squeeze_non_geo_dims,
             apply_preferred_chunks,
             merge_datasets,
         )
@@ -2734,9 +2744,7 @@ class FieldList(Sequence[Field]):
                 combine_attrs="identical",
                 compat="no_conflicts",
             ):
-                out = ds.squeeze() if squeeze else ds
-                if squeeze:
-                    _prune_preferred_chunks(out)
+                out = _squeeze_non_geo_dims(ds) if squeeze else ds
                 if chunks is not None:
                     out = apply_preferred_chunks(out, chunks)
                 merged.append(out)

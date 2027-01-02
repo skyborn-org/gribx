@@ -790,6 +790,19 @@ def _find_cf_grid_mapping_var(
     return None
 
 
+def _set_standard_parallels(meta: dict[str, Any], sp: Any) -> None:
+    if isinstance(sp, (list, tuple, np.ndarray)):
+        if len(sp) >= 2:
+            meta.setdefault("Latin1InDegrees", float(sp[0]))
+            meta.setdefault("Latin2InDegrees", float(sp[1]))
+        elif len(sp) == 1:
+            meta.setdefault("Latin1InDegrees", float(sp[0]))
+            meta.setdefault("Latin2InDegrees", float(sp[0]))
+    elif sp is not None:
+        meta.setdefault("Latin1InDegrees", float(sp))
+        meta.setdefault("Latin2InDegrees", float(sp))
+
+
 def _infer_grib_meta_from_cf_grid_mapping(da: xr.DataArray, meta: dict[str, Any]) -> None:
     """Populate missing GRIB2 Section 3 metadata from a CF ``grid_mapping`` variable."""
     if "gridType" in meta:
@@ -815,13 +828,7 @@ def _infer_grib_meta_from_cf_grid_mapping(da: xr.DataArray, meta: dict[str, Any]
         meta.setdefault("angleOfRotationInDegrees", float(gm.get("north_pole_grid_longitude") or 0.0))
     elif gname == "lambert_conformal_conic":
         meta.setdefault("gridType", "lambert")
-        sp = gm.get("standard_parallel")
-        if isinstance(sp, (list, tuple, np.ndarray)) and len(sp) >= 2:
-            meta.setdefault("Latin1InDegrees", float(sp[0]))
-            meta.setdefault("Latin2InDegrees", float(sp[1]))
-        elif sp is not None:
-            meta.setdefault("Latin1InDegrees", float(sp))
-            meta.setdefault("Latin2InDegrees", float(sp))
+        _set_standard_parallels(meta, gm.get("standard_parallel"))
         if gm.get("latitude_of_projection_origin") is not None:
             meta.setdefault("LaDInDegrees", float(gm["latitude_of_projection_origin"]))
         if gm.get("longitude_of_central_meridian") is not None:
@@ -854,10 +861,7 @@ def _infer_grib_meta_from_cf_grid_mapping(da: xr.DataArray, meta: dict[str, Any]
             meta.setdefault("centralLongitudeInDegrees", float(gm["longitude_of_projection_origin"]))
     elif gname == "albers_conical_equal_area":
         meta.setdefault("gridType", "albers")
-        sp = gm.get("standard_parallel")
-        if isinstance(sp, (list, tuple, np.ndarray)) and len(sp) >= 2:
-            meta.setdefault("Latin1InDegrees", float(sp[0]))
-            meta.setdefault("Latin2InDegrees", float(sp[1]))
+        _set_standard_parallels(meta, gm.get("standard_parallel"))
         if gm.get("latitude_of_projection_origin") is not None:
             meta.setdefault("LaDInDegrees", float(gm["latitude_of_projection_origin"]))
         if gm.get("longitude_of_central_meridian") is not None:
