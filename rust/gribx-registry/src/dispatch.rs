@@ -2686,6 +2686,7 @@ mod tests {
                 p1,
                 p2: 0,
                 time_range_indicator: 0,
+                step_units: 1,
                 ..Grib1Fields::default()
             }
         };

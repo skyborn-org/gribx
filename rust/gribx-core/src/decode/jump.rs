@@ -6301,13 +6301,14 @@ for v in vals:
         ));
 
         // GRIB1 simple header with bpv=65
+        let g1_sec1 = vec![0u8; 28];
         let mut g1_hdr = vec![0u8; 11];
         g1_hdr[10] = 65;
         let mut os1 = OutputSlice::F64(&mut out);
         assert!(matches!(
             decode_submessage_sliced_payload(
                 1,
-                None,
+                Some(&g1_sec1),
                 &g1_hdr,
                 grid_bad,
                 opts,
