@@ -4012,6 +4012,16 @@ pub(crate) enum FixedWidthKind {
     },
 }
 
+#[inline]
+fn validate_simple_bpv(bpv: u8) -> Result<(), DecodeError> {
+    if bpv > 64 {
+        return Err(DecodeError::InvalidData {
+            msg: format!("simple packing bitsPerValue={bpv} exceeds max 64"),
+        });
+    }
+    Ok(())
+}
+
 pub(crate) fn inspect_fixed_width_packing(
     edition: u8,
     sec1: Option<&[u8]>,
@@ -4063,6 +4073,7 @@ pub(crate) fn inspect_fixed_width_packing(
             if !add_flag {
                 let ref_val = ibm_to_f64(u32_be(&data_header[6..10]));
                 let bpv = data_header[10];
+                validate_simple_bpv(bpv)?;
                 return Ok(Some(FixedWidthKind::Simple {
                     hdr_bytes: 11,
                     bpv,
@@ -4094,6 +4105,7 @@ pub(crate) fn inspect_fixed_width_packing(
                     let bin_scale = signed2(&tpl[4..6]) as i32;
                     let dec_scale = signed2(&tpl[6..8]) as i32;
                     let bpv = tpl[8];
+                    validate_simple_bpv(bpv)?;
                     Ok(Some(FixedWidthKind::Simple {
                         hdr_bytes: 5,
                         bpv,
@@ -4243,7 +4255,10 @@ pub(crate) fn plan_fixed_width_byte_ranges_from_kind(
     ranges: &[RangeSpec],
 ) -> Result<Vec<SubmessageByteRange>, DecodeError> {
     let (hdr_bytes, elem_bits) = match *kind {
-        FixedWidthKind::Simple { hdr_bytes, bpv, .. } => (hdr_bytes, bpv as usize),
+        FixedWidthKind::Simple { hdr_bytes, bpv, .. } => {
+            validate_simple_bpv(bpv)?;
+            (hdr_bytes, bpv as usize)
+        }
         FixedWidthKind::Ieee {
             hdr_bytes,
             precision,
@@ -4434,6 +4449,7 @@ pub fn decode_submessage_sliced_payload_with_bitmap(
             dec_scale,
             ..
         } => {
+            validate_simple_bpv(bpv)?;
             if bpv == 0 {
                 fill_prefix(out, total_req, ref_val);
                 return Ok(());
@@ -4515,6 +4531,7 @@ fn decode_fixed_width_coded_slices(
             dec_scale,
             ..
         } => {
+            validate_simple_bpv(bpv)?;
             if bpv == 0 {
                 fill_prefix(coded_out, total_coded, ref_val);
                 return Ok(());
@@ -6189,5 +6206,112 @@ for v in vals:
                 }
             }
         }
+    }
+
+    #[test]
+    fn fixed_width_sliced_decoders_reject_bpv_over_64() {
+        use crate::decode::decode_submessage_sliced_payload;
+
+        let spec = Grib2EncodeSpec {
+            grid: GridSpec::RegularLl {
+                ni: 4,
+                nj: 1,
+                lat_first: 10.0,
+                lat_last: 10.0,
+                lon_first: 0.0,
+                lon_last: 30.0,
+                di: None,
+                dj: None,
+                i_scans_negatively: false,
+                j_scans_positively: false,
+                j_points_are_consecutive: false,
+                alternative_row_scanning: false,
+            },
+            ..Grib2EncodeSpec::default()
+        };
+        let mut msg = encode_grib2_message(
+            InputValues::F64(&[1.0, 2.0, 3.0, 4.0]),
+            &spec,
+            PackingSpec::Simple { bits_per_value: 16 },
+        )
+        .unwrap();
+        let gf = GribFile::from_bytes(msg.clone());
+        let sub = &gf.submessages()[0];
+        let s5_off = sub.sections[5].unwrap().offset;
+        let s7_off = sub.sections[7].unwrap().offset;
+        // Patch Template 5.0 bitsPerValue to 65 and enlarge Section 7 payload to >= 33 bytes
+        msg[s5_off + 19] = 65;
+        let mut patched = Vec::new();
+        patched.extend_from_slice(&msg[..s7_off]);
+        let new_s7_len = 5 + 33;
+        patched.extend_from_slice(&(new_s7_len as u32).to_be_bytes());
+        patched.push(7);
+        patched.extend_from_slice(&vec![0xAAu8; 33]);
+        patched.extend_from_slice(b"7777");
+        let total_len = patched.len() as u64;
+        patched[8..16].copy_from_slice(&total_len.to_be_bytes());
+
+        let gf_bad = GribFile::from_bytes(patched);
+        let meta_bad = gf_bad.resolve_all_meta(Registry::global(), false, false);
+        let sub_bad = &gf_bad.submessages()[0];
+        let grid_bad = &meta_bad[0].grid;
+        let ranges = [RangeSpec { start: 0, len: 4 }];
+        let opts = DecodeOptions::default();
+
+        assert!(matches!(
+            plan_submessage_byte_ranges_with_options(
+                gf_bad.as_bytes(),
+                sub_bad,
+                grid_bad,
+                &ranges,
+                opts,
+            ),
+            Err(DecodeError::InvalidData { .. })
+        ));
+
+        let sec5_bad = sub_bad.sections[5].unwrap().slice(gf_bad.as_bytes());
+        let sec7_bad = sub_bad.sections[7].unwrap().slice(gf_bad.as_bytes());
+        let fake_slices = [(
+            SubmessageByteRange {
+                section7_rel_offset: 0,
+                byte_len: sec7_bad.len() - 5,
+                start_point: 0,
+                point_count: 4,
+            },
+            &sec7_bad[5..],
+        )];
+        let mut out = vec![0.0_f64; 4];
+        let mut os = OutputSlice::F64(&mut out);
+        assert!(matches!(
+            decode_submessage_sliced_payload(
+                2,
+                None,
+                sec5_bad,
+                grid_bad,
+                opts,
+                &fake_slices,
+                &ranges,
+                &mut os,
+            ),
+            Err(DecodeError::InvalidData { .. })
+        ));
+
+        // GRIB1 simple header with bpv=65
+        let mut g1_hdr = vec![0u8; 11];
+        g1_hdr[10] = 65;
+        let mut os1 = OutputSlice::F64(&mut out);
+        assert!(matches!(
+            decode_submessage_sliced_payload(
+                1,
+                None,
+                &g1_hdr,
+                grid_bad,
+                opts,
+                &fake_slices,
+                &ranges,
+                &mut os1,
+            ),
+            Err(DecodeError::InvalidData { .. })
+        ));
     }
 }

@@ -494,6 +494,11 @@ pub fn count_grib2_complex_missing(
             msg: format!("unsupported missingValueManagementUsed={missing_mgmt}"),
         });
     }
+    if ngroups > n_vals {
+        return Err(DecodeError::InvalidData {
+            msg: format!("GRIB2 complex ngroups {ngroups} exceeds coded value count {n_vals}"),
+        });
+    }
 
     let sec7 = sub.sections[7]
         .ok_or(DecodeError::Truncated {
@@ -2176,6 +2181,50 @@ mod tests {
                 decode_grib2_complex(&tpl, drt, &[], 16, None, f64::NAN, &mut os).unwrap_err();
             assert!(matches!(err, DecodeError::InvalidData { .. }));
         }
+    }
+
+    #[test]
+    fn count_complex_missing_rejects_ngroups_exceeding_n_vals_without_looping() {
+        let mut s5 = vec![0u8; 49];
+        s5[0..4].copy_from_slice(&49u32.to_be_bytes());
+        s5[4] = 5;
+        s5[5..9].copy_from_slice(&1u32.to_be_bytes());
+        s5[9..11].copy_from_slice(&2u16.to_be_bytes());
+        s5[22] = 1; // missingValueManagementUsed = 1
+        s5[31..35].copy_from_slice(&u32::MAX.to_be_bytes()); // ngroups = u32::MAX
+
+        let s7 = vec![0u8, 0, 0, 5, 7];
+        let mut msg = Vec::new();
+        msg.extend_from_slice(b"GRIB\0\0\0\x02");
+        let tot_pos = msg.len();
+        msg.extend_from_slice(&0u64.to_be_bytes());
+        let s5_off = msg.len();
+        msg.extend_from_slice(&s5);
+        let s7_off = msg.len();
+        msg.extend_from_slice(&s7);
+        msg.extend_from_slice(b"7777");
+        let tot = msg.len() as u64;
+        msg[tot_pos..tot_pos + 8].copy_from_slice(&tot.to_be_bytes());
+
+        let mut sections = [None; 8];
+        sections[5] = Some(crate::header::SectionSpan {
+            offset: s5_off,
+            len: s5.len(),
+        });
+        sections[7] = Some(crate::header::SectionSpan {
+            offset: s7_off,
+            len: s7.len(),
+        });
+        let sub = crate::header::SubmessageRef {
+            edition: 2,
+            msg_offset: 0,
+            msg_len: msg.len(),
+            sub_index: 0,
+            md5_grid_section: [0u8; 16],
+            sections,
+        };
+        let err = count_grib2_complex_missing(&msg, &sub, 1).unwrap_err();
+        assert!(matches!(err, DecodeError::InvalidData { .. }));
     }
 
     #[test]
