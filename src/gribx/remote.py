@@ -769,12 +769,13 @@ class _ThreadSafeHttpKeepAlivePool:
         self._header_provider = header_provider
         self._local = threading.local()
         self._lock = threading.Lock()
-        self._clients: list[_HttpKeepAliveClient] = []
+        self._clients: list[tuple[weakref.ref[threading.Thread], _HttpKeepAliveClient]] = []
         self._redirect_hosts: dict[str, str] = {}
         self._gen = 0
         self._closed = False
 
     def _get_client(self) -> _HttpKeepAliveClient:
+        stale_clients: list[_HttpKeepAliveClient] = []
         with self._lock:
             if self._closed:
                 raise RuntimeError("HTTP keep-alive pool is closed")
@@ -782,6 +783,13 @@ class _ThreadSafeHttpKeepAlivePool:
             client_gen: int = getattr(self._local, "gen", -1)
             if client is not None and client_gen == self._gen:
                 return client
+            live_entries: list[tuple[weakref.ref[threading.Thread], _HttpKeepAliveClient]] = []
+            for thread_ref, existing in self._clients:
+                owner = thread_ref()
+                if owner is None or not owner.is_alive():
+                    stale_clients.append(existing)
+                else:
+                    live_entries.append((thread_ref, existing))
             client = _HttpKeepAliveClient(
                 self.timeout,
                 self.allow_env_proxy,
@@ -789,10 +797,13 @@ class _ThreadSafeHttpKeepAlivePool:
                 redirect_hosts=self._redirect_hosts,
                 redirect_lock=self._lock,
             )
-            self._clients.append(client)
+            live_entries.append((weakref.ref(threading.current_thread()), client))
+            self._clients = live_entries
             self._local.client = client
             self._local.gen = self._gen
-            return client
+        for stale in stale_clients:
+            stale.close()
+        return client
 
     def fetch(
         self,
@@ -850,7 +861,7 @@ class _ThreadSafeHttpKeepAlivePool:
         with self._lock:
             self._closed = True
             self._gen += 1
-            clients = list(self._clients)
+            clients = [client for _, client in self._clients]
             self._clients.clear()
         self._local.client = None
         self._local.gen = -1
@@ -5692,6 +5703,42 @@ class GribManifestStore(MutableMapping[str, bytes]):
             **self._data_grid_shapes,
             **self._coord_grid_shapes,
         }
+        self._http_pool_lock = threading.Lock()
+        self._http_pool: _ThreadSafeHttpKeepAlivePool | None = None
+        self._http_pool_finalizer: weakref.finalize | None = None
+        self._closed = False
+
+    def _get_http_pool(self) -> _ThreadSafeHttpKeepAlivePool:
+        with self._http_pool_lock:
+            if self._closed:
+                raise RuntimeError("GribManifestStore is closed")
+            if self._http_pool is None:
+                pool = _ThreadSafeHttpKeepAlivePool(
+                    _effective_timeout(self._connect_timeout, self._read_timeout),
+                    self._allow_env_proxy,
+                )
+                self._http_pool = pool
+                self._http_pool_finalizer = weakref.finalize(self, pool.close)
+            return self._http_pool
+
+    def close(self) -> None:
+        """Close any persistent HTTP keep-alive sockets owned by this store."""
+        with self._http_pool_lock:
+            self._closed = True
+            pool = self._http_pool
+            self._http_pool = None
+            finalizer = self._http_pool_finalizer
+            self._http_pool_finalizer = None
+        if finalizer is not None:
+            finalizer.detach()
+        if pool is not None:
+            pool.close()
+
+    def __enter__(self) -> GribManifestStore:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
 
     def to_virtual_references_json(self) -> str:
         """Return the underlying Kerchunk v1 / VirtualiZarr JSON document."""
@@ -5749,13 +5796,7 @@ class GribManifestStore(MutableMapping[str, bytes]):
                 read_timeout=self._read_timeout,
             )
         else:
-            raw, _ = _fetch_http_sync(
-                location,
-                byte_range,
-                connect_timeout=self._connect_timeout,
-                read_timeout=self._read_timeout,
-                allow_env_proxy=self._allow_env_proxy,
-            )
+            raw, _ = self._get_http_pool().fetch(location, byte_range)
         if len(raw) != length:
             raise EOFError(
                 f"short remote read on {location!r} at range={byte_range}: expected {length} bytes, got {len(raw)}"
