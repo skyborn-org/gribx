@@ -2690,3 +2690,434 @@ def test_download_remote_grib_async_cancellation_cleans_up_temp_file(
     asyncio.run(_run_cancel_during_write())
     assert not out_write_cancel.exists()
     assert list(tmp_path.glob(".gribx_dl_*.tmp")) == []
+
+
+def _start_concurrent_tracking_server(
+    blobs: dict[str, bytes],
+    *,
+    delay_seconds: float,
+):
+    lock = threading.Lock()
+    stats: dict[str, Any] = {"in_flight": 0, "max_in_flight": 0, "requests": 0}
+
+    class _Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            rng = self.headers.get("Range")
+            with lock:
+                stats["requests"] += 1
+                stats["in_flight"] += 1
+                if stats["in_flight"] > stats["max_in_flight"]:
+                    stats["max_in_flight"] = stats["in_flight"]
+            try:
+                if delay_seconds > 0.0:
+                    time.sleep(delay_seconds)
+                data = blobs.get(self.path)
+                if data is None:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if rng and rng.startswith("bytes="):
+                    spec = rng[6:].split(",", 1)[0].strip()
+                    s_str, e_str = spec.split("-", 1)
+                    start = int(s_str) if s_str else 0
+                    end = min(int(e_str) if e_str else len(data) - 1, len(data) - 1)
+                    chunk = data[start : end + 1]
+                    self.send_response(206)
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{len(data)}")
+                    self.send_header("Content-Length", str(len(chunk)))
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.end_headers()
+                    self.wfile.write(chunk)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Accept-Ranges", "bytes")
+                self.end_headers()
+                self.wfile.write(data)
+            finally:
+                with lock:
+                    stats["in_flight"] -= 1
+
+    server = _QuietHTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, stats, lock, f"http://127.0.0.1:{port}"
+
+
+def _build_fixed_stride_archive(
+    n_times: int,
+    vars_spec: tuple[tuple[str, int], ...],
+) -> tuple[bytes, int, list[bytes]]:
+    raw_slots: list[bytes] = []
+    for hr in range(n_times):
+        for var_i, (sn, lv) in enumerate(vars_spec):
+            raw_slots.append(
+                _encode_msg(
+                    ni=8,
+                    nj=5,
+                    short_name=sn,
+                    level=lv,
+                    type_of_level="isobaricInhPa",
+                    data_date=20240601,
+                    data_time=hr * 100,
+                    seed=hr * 10 + var_i,
+                )
+            )
+    max_slot_len = max(len(x) for x in raw_slots)
+    fixed_stride = ((max_slot_len + 64) + 63) // 64 * 64
+    fixed_blob = b"".join(x.ljust(fixed_stride, b"\x00") for x in raw_slots)
+    return fixed_blob, fixed_stride, raw_slots
+
+
+def test_sync_fixed_stride_probe_concurrent_speedup(tmp_path: Path) -> None:
+    # 8 hourly steps x 3 variables = 24 fixed-stride slots (small-archive full probe)
+    fixed_blob, fixed_stride, raw_slots = _build_fixed_stride_archive(8, (("t", 500), ("u", 850), ("v", 850)))
+    # 8 hourly steps x 8 variables = 64 fixed-stride slots (large regular discovery with ensure_slots)
+    large_vars = tuple((sn, lv) for sn in ("t", "u", "v", "q") for lv in (500, 850))
+    large_blob, _large_stride, _ = _build_fixed_stride_archive(8, large_vars)
+
+    server, stats, lock, base = _start_concurrent_tracking_server(
+        {"/fixed.grib2": fixed_blob, "/large.grib2": large_blob},
+        delay_seconds=0.025,
+    )
+
+    def _reset_stats() -> None:
+        with lock:
+            stats["in_flight"] = 0
+            stats["max_in_flight"] = 0
+            stats["requests"] = 0
+
+    try:
+        url = f"{base}/fixed.grib2"
+
+        # 1. probe_remote_index: max_concurrency=1 vs max_concurrency=8
+        _reset_stats()
+        t0 = time.monotonic()
+        entries_seq = gribx.probe_remote_index(
+            url, stride_bytes="auto", max_probe_messages=64, max_concurrency=1
+        )
+        dt_seq = time.monotonic() - t0
+        with lock:
+            seq_max_in_flight = stats["max_in_flight"]
+
+        _reset_stats()
+        t0 = time.monotonic()
+        entries_par = gribx.probe_remote_index(
+            url, stride_bytes="auto", max_probe_messages=64, max_concurrency=8
+        )
+        dt_par = time.monotonic() - t0
+        with lock:
+            par_max_in_flight = stats["max_in_flight"]
+
+        assert len(entries_seq) == len(raw_slots) == 24
+        assert entries_par == entries_seq
+        assert seq_max_in_flight == 1
+        assert par_max_in_flight >= 4
+        assert dt_seq / max(dt_par, 1e-6) >= 3.0
+
+        # 2. open_remote forwards eff_max_concurrency into fixed-stride probing
+        _reset_stats()
+        t0 = time.monotonic()
+        ds_seq = gribx.open_remote(
+            url,
+            stride_bytes="auto",
+            max_probe_messages=64,
+            filter_by_keys={"shortName": "t"},
+            max_concurrency=1,
+        )
+        dt_open_seq = time.monotonic() - t0
+        with lock:
+            open_seq_in_flight = stats["max_in_flight"]
+
+        _reset_stats()
+        t0 = time.monotonic()
+        ds_par = gribx.open_remote(
+            url,
+            stride_bytes="auto",
+            max_probe_messages=64,
+            filter_by_keys={"shortName": "t"},
+            max_concurrency=8,
+        )
+        dt_open_par = time.monotonic() - t0
+        with lock:
+            open_par_in_flight = stats["max_in_flight"]
+
+        np.testing.assert_allclose(ds_par["t"].values, ds_seq["t"].values, rtol=0.0, atol=0.0)
+        ds_seq.close()
+        ds_par.close()
+        assert open_seq_in_flight == 1
+        assert open_par_in_flight >= 4
+        assert dt_open_seq / max(dt_open_par, 1e-6) >= 3.0
+
+        # 3. download_remote_grib forwards eff_max_concurrency into fixed-stride probing
+        out_seq = tmp_path / "dl_seq.grib2"
+        out_par = tmp_path / "dl_par.grib2"
+        _reset_stats()
+        t0 = time.monotonic()
+        st_seq = gribx.download_remote_grib(
+            url,
+            out_seq,
+            stride_bytes="auto",
+            max_probe_messages=64,
+            filter_by_keys={"shortName": "t"},
+            max_concurrency=1,
+        )
+        dt_dl_seq = time.monotonic() - t0
+        with lock:
+            dl_seq_in_flight = stats["max_in_flight"]
+
+        _reset_stats()
+        t0 = time.monotonic()
+        st_par = gribx.download_remote_grib(
+            url,
+            out_par,
+            stride_bytes="auto",
+            max_probe_messages=64,
+            filter_by_keys={"shortName": "t"},
+            max_concurrency=8,
+        )
+        dt_dl_par = time.monotonic() - t0
+        with lock:
+            dl_par_in_flight = stats["max_in_flight"]
+
+        assert st_par["written_messages"] == st_seq["written_messages"] == 8
+        assert out_par.read_bytes() == out_seq.read_bytes()
+        assert dl_seq_in_flight == 1
+        assert dl_par_in_flight >= 4
+        assert dt_dl_seq / max(dt_dl_par, 1e-6) >= 3.0
+
+        # 4. Large regular discovery (Phases 1, 3, and 4 via ensure_slots) runs concurrently
+        large_url = f"{base}/large.grib2"
+        _reset_stats()
+        inferred_seq = gribx.probe_remote_index(
+            large_url, stride_bytes="auto", max_probe_messages=10, max_concurrency=1
+        )
+        with lock:
+            large_seq_in_flight = stats["max_in_flight"]
+
+        _reset_stats()
+        inferred_par = gribx.probe_remote_index(
+            large_url, stride_bytes="auto", max_probe_messages=10, max_concurrency=8
+        )
+        with lock:
+            large_par_in_flight = stats["max_in_flight"]
+
+        assert len(inferred_par) == 64
+        assert inferred_par == inferred_seq
+        assert large_seq_in_flight == 1
+        assert large_par_in_flight >= 3
+        assert fixed_stride > 0
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_probe_remote_index_custom_sync_fetcher_concurrency_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fixed_blob, fixed_stride, raw_slots = _build_fixed_stride_archive(6, (("t", 500), ("u", 850)))
+    main_tid = threading.get_ident()
+    lock = threading.Lock()
+    state: dict[str, Any] = {"in_flight": 0, "max_in_flight": 0, "tids": set()}
+
+    def _reset() -> None:
+        with lock:
+            state["in_flight"] = 0
+            state["max_in_flight"] = 0
+            state["tids"] = set()
+
+    def _custom_fetcher(_url: str, byte_range: tuple[int, int] | None = None) -> bytes:
+        assert byte_range is not None
+        with lock:
+            state["in_flight"] += 1
+            state["max_in_flight"] = max(state["max_in_flight"], state["in_flight"])
+            state["tids"].add(threading.get_ident())
+        try:
+            time.sleep(0.015)
+            return fixed_blob[byte_range[0] : byte_range[1] + 1]
+        finally:
+            with lock:
+                state["in_flight"] -= 1
+
+    # 1. Verify probe_remote_index resolves default max_concurrency=1 for custom sync fetcher
+    #    and forwards explicit max_concurrency > 1 when requested.
+    seen_max_conc: list[int] = []
+    orig_impl = gribx_remote._probe_remote_index_sync_impl
+
+    def _spy_impl(*args: Any, **kwargs: Any) -> tuple[list[dict[str, Any]], int | None]:
+        seen_max_conc.append(int(kwargs.get("max_concurrency", 1)))
+        return orig_impl(*args, **kwargs)
+
+    monkeypatch.setattr(gribx_remote, "_probe_remote_index_sync_impl", _spy_impl)
+    url = "https://example.invalid/custom_probe.grib2"
+
+    _reset()
+    entries_default = gribx.probe_remote_index(
+        url, stride_bytes=fixed_stride, max_probe_messages=32, fetcher=_custom_fetcher
+    )
+    assert len(entries_default) == len(raw_slots)
+    assert seen_max_conc[-1] == 1
+    assert state["max_in_flight"] == 1
+    assert state["tids"] == {main_tid}
+
+    _reset()
+    entries_explicit = gribx.probe_remote_index(
+        url,
+        stride_bytes=fixed_stride,
+        max_probe_messages=32,
+        fetcher=_custom_fetcher,
+        max_concurrency=4,
+    )
+    assert len(entries_explicit) == len(raw_slots)
+    assert seen_max_conc[-1] == 4
+
+    # 2. Direct _probe_remote_index_sync_impl with known total_bytes:
+    #    max_concurrency=1 stays single-threaded and never creates a ThreadPoolExecutor;
+    #    explicit max_concurrency=4 runs concurrently across workers.
+    _reset()
+    entries_serial, _ = orig_impl(
+        url,
+        stride_bytes=fixed_stride,
+        probe_bytes=4096,
+        max_probe_messages=32,
+        fetch_obj_range=lambda rng: _custom_fetcher(url, rng),
+        get_total_bytes=lambda: len(fixed_blob),
+        prefer_local=False,
+        defs_list=None,
+        max_concurrency=1,
+    )
+    assert len(entries_serial) == len(raw_slots)
+    assert state["max_in_flight"] == 1
+    assert state["tids"] == {main_tid}
+
+    _reset()
+    entries_par, _ = orig_impl(
+        url,
+        stride_bytes=fixed_stride,
+        probe_bytes=4096,
+        max_probe_messages=32,
+        fetch_obj_range=lambda rng: _custom_fetcher(url, rng),
+        get_total_bytes=lambda: len(fixed_blob),
+        prefer_local=False,
+        defs_list=None,
+        max_concurrency=4,
+    )
+    assert entries_par == entries_serial
+    assert 2 <= state["max_in_flight"] <= 4
+
+    # 3. Invalid max_concurrency is rejected cleanly.
+    with pytest.raises(ValueError, match="max_concurrency"):
+        gribx.probe_remote_index(url, fetcher=_custom_fetcher, max_concurrency=0)
+    with pytest.raises(TypeError, match="max_concurrency"):
+        gribx.probe_remote_index(url, fetcher=_custom_fetcher, max_concurrency=True)
+
+
+def test_probe_remote_index_sync_concurrent_and_async_parity() -> None:
+    # 12 hourly steps x 3 variables = 36 fixed-stride slots
+    fixed_blob, fixed_stride, raw_slots = _build_fixed_stride_archive(
+        12, (("t", 500), ("u", 850), ("v", 850))
+    )
+
+    # Irregular archive 1: corrupted variable at midpoint block
+    irreg_var_slots = list(raw_slots)
+    irreg_var_slots[len(irreg_var_slots) // 2] = _encode_msg(
+        ni=8,
+        nj=5,
+        short_name="q",
+        level=700,
+        type_of_level="isobaricInhPa",
+        data_date=20240601,
+        data_time=600,
+        seed=99,
+    )
+    irreg_var_blob = b"".join(x.ljust(fixed_stride, b"\x00") for x in irreg_var_slots)
+
+    # Irregular archive 2: corrupted magic at last slot
+    irreg_magic_buf = bytearray(fixed_blob)
+    last_slot_off = (len(raw_slots) - 1) * fixed_stride
+    irreg_magic_buf[last_slot_off : last_slot_off + 4] = b"NOPE"
+    irreg_magic_blob = bytes(irreg_magic_buf)
+
+    # Irregular archive 3: corrupted time key inside first time block (slot 2)
+    irreg_first_slots = list(raw_slots)
+    irreg_first_slots[2] = _encode_msg(
+        ni=8,
+        nj=5,
+        short_name="v",
+        level=850,
+        type_of_level="isobaricInhPa",
+        data_date=20240601,
+        data_time=900,
+        seed=77,
+    )
+    irreg_first_blob = b"".join(x.ljust(fixed_stride, b"\x00") for x in irreg_first_slots)
+
+    server, _reqs, _lock, base = _start_mock_server(
+        {
+            "/fixed.grib2": fixed_blob,
+            "/irreg_var.grib2": irreg_var_blob,
+            "/irreg_magic.grib2": irreg_magic_blob,
+            "/irreg_first.grib2": irreg_first_blob,
+        }
+    )
+    try:
+        # Regular archive parity: small full-probe and large inferred discovery
+        for max_probe in (64, 10):
+            sync_1 = gribx.probe_remote_index(
+                f"{base}/fixed.grib2",
+                stride_bytes="auto",
+                max_probe_messages=max_probe,
+                probe_bytes=256,
+                max_concurrency=1,
+            )
+            sync_8 = gribx.probe_remote_index(
+                f"{base}/fixed.grib2",
+                stride_bytes="auto",
+                max_probe_messages=max_probe,
+                probe_bytes=256,
+                max_concurrency=8,
+            )
+            async_8 = asyncio.run(
+                gribx.probe_remote_index_async(
+                    f"{base}/fixed.grib2",
+                    stride_bytes="auto",
+                    max_probe_messages=max_probe,
+                    probe_bytes=256,
+                    max_concurrency=8,
+                )
+            )
+            assert sync_8 == sync_1 == async_8
+
+        # Irregular archive ValueError message parity across sync(1), sync(8), and async(8)
+        error_cases: list[tuple[str, int | str, int]] = [
+            ("/irreg_var.grib2", "auto", 10),
+            ("/irreg_magic.grib2", fixed_stride, 10),
+            ("/irreg_first.grib2", fixed_stride, 10),
+        ]
+        for path, stride_arg, max_probe in error_cases:
+            url = f"{base}{path}"
+            with pytest.raises(ValueError) as exc_sync_1:
+                gribx.probe_remote_index(
+                    url, stride_bytes=stride_arg, max_probe_messages=max_probe, max_concurrency=1
+                )
+            with pytest.raises(ValueError) as exc_sync_8:
+                gribx.probe_remote_index(
+                    url, stride_bytes=stride_arg, max_probe_messages=max_probe, max_concurrency=8
+                )
+            with pytest.raises(ValueError) as exc_async_8:
+                asyncio.run(
+                    gribx.probe_remote_index_async(
+                        url, stride_bytes=stride_arg, max_probe_messages=max_probe, max_concurrency=8
+                    )
+                )
+            assert str(exc_sync_8.value) == str(exc_sync_1.value) == str(exc_async_8.value)
+    finally:
+        server.shutdown()
+        server.server_close()

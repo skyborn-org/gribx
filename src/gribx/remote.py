@@ -41,7 +41,7 @@ from collections.abc import (
     Sized,
 )
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar, runtime_checkable
 
 from . import _gribx_rs
 from ._defs import defs_list_or_none
@@ -3509,6 +3509,9 @@ def _validate_probe_args(
     return stride_bytes, p_bytes, m_msgs
 
 
+_ProbeResT = TypeVar("_ProbeResT")
+
+
 def _probe_remote_index_sync_impl(
     url: str,
     *,
@@ -3519,11 +3522,37 @@ def _probe_remote_index_sync_impl(
     get_total_bytes: Callable[[], int | None],
     prefer_local: bool,
     defs_list: list[str] | None,
+    max_concurrency: int = 1,
+    executor: concurrent.futures.ThreadPoolExecutor | None = None,
 ) -> tuple[list[dict[str, Any]], int | None]:
     stride_bytes, probe_bytes, max_probe_messages = _validate_probe_args(
         stride_bytes, probe_bytes, max_probe_messages
     )
+    eff_workers = max(1, int(max_concurrency))
+    owned_executor: concurrent.futures.ThreadPoolExecutor | None = None
     probed_by_slot: dict[int, dict[str, Any]] = {}
+
+    def run_batch(fn: Callable[[int], _ProbeResT], items: Sequence[int]) -> list[_ProbeResT]:
+        nonlocal owned_executor
+        if not items:
+            return []
+        if eff_workers <= 1 or len(items) <= 1:
+            return [fn(item) for item in items]
+        pool = executor
+        if pool is None:
+            if owned_executor is None:
+                owned_executor = concurrent.futures.ThreadPoolExecutor(max_workers=eff_workers)
+            pool = owned_executor
+        futures = [pool.submit(fn, item) for item in items]
+        results: list[_ProbeResT] = []
+        try:
+            for fut in futures:
+                results.append(fut.result())
+        except BaseException:
+            for fut in futures:
+                fut.cancel()
+            raise
+        return results
 
     def fetch_window(off: int, length: int) -> bytes:
         tot = get_total_bytes()
@@ -3549,7 +3578,6 @@ def _probe_remote_index_sync_impl(
                     off = off + pad
                     hdr = hdr[pad:]
                     if len(hdr) < probe_bytes:
-                        tot = get_total_bytes()
                         extra = fetch_window(off + len(hdr), probe_bytes - len(hdr))
                         if extra:
                             hdr = hdr + extra
@@ -3571,161 +3599,182 @@ def _probe_remote_index_sync_impl(
         )
         return entry, hdr
 
-    entry0, hdr0 = probe_at(0, 0)
-    if entry0 is None:
-        raise ValueError(f"empty remote GRIB object at {url!r}")
-    probed_by_slot[0] = entry0
-    msg0_len = int(entry0["length"])
-    total_bytes = get_total_bytes()
+    try:
+        entry0, hdr0 = probe_at(0, 0)
+        if entry0 is None:
+            raise ValueError(f"empty remote GRIB object at {url!r}")
+        probed_by_slot[0] = entry0
+        msg0_len = int(entry0["length"])
+        total_bytes = get_total_bytes()
 
-    if total_bytes is not None and msg0_len == total_bytes:
-        return [entry0], total_bytes
+        if total_bytes is not None and msg0_len == total_bytes:
+            return [entry0], total_bytes
 
-    fixed_stride: int | None = None
-    n_slots: int | None = None
+        fixed_stride: int | None = None
+        n_slots: int | None = None
 
-    if isinstance(stride_bytes, int):
-        if msg0_len > stride_bytes:
-            raise ValueError(f"message 0 length ({msg0_len}) exceeds fixed stride_bytes ({stride_bytes})")
-        fixed_stride = stride_bytes
-        if total_bytes is not None:
-            if total_bytes % fixed_stride != 0:
-                raise ValueError(
-                    f"total_file_bytes ({total_bytes}) is not divisible by stride_bytes ({fixed_stride})"
-                )
-            n_slots = total_bytes // fixed_stride
-            for s_idx in sorted({idx for idx in (1, n_slots // 2, n_slots - 1) if 0 < idx < n_slots}):
-                magic = fetch_window(s_idx * fixed_stride, 4)
-                if magic != b"GRIB":
-                    raise ValueError(f"expected GRIB magic at slot {s_idx} (offset {s_idx * fixed_stride})")
-    elif stride_bytes == "auto" and total_bytes is not None:
-        tail0 = hdr0[msg0_len:] if len(hdr0) > msg0_len else b""
-        if len(tail0) < 4:
-            tail0 = fetch_window(msg0_len, 4096)
-        pad_idx = tail0.find(b"GRIB")
-        if pad_idx != -1 and all(b == 0 for b in tail0[:pad_idx]):
-            cand = msg0_len + pad_idx
-            if cand > 0 and total_bytes % cand == 0:
-                n_cand = total_bytes // cand
-                anchors_ok = True
-                for s_idx in sorted({idx for idx in (1, n_cand // 2, n_cand - 1) if 0 < idx < n_cand}):
-                    if fetch_window(s_idx * cand, 4) != b"GRIB":
-                        anchors_ok = False
-                        break
-                if anchors_ok:
-                    fixed_stride = cand
-                    n_slots = n_cand
-
-    if fixed_stride is not None:
-        if n_slots is None:
-            # No total_bytes exposed (e.g. custom headerless fetcher): probe sequentially by stride
-            entries = [entry0]
-            for s_idx in range(1, max_probe_messages):
-                ent, _ = probe_at(s_idx * fixed_stride, s_idx)
-                if ent is None:
-                    break
-                if int(ent["length"]) > fixed_stride:
+        if isinstance(stride_bytes, int):
+            if msg0_len > stride_bytes:
+                raise ValueError(f"message 0 length ({msg0_len}) exceeds fixed stride_bytes ({stride_bytes})")
+            stride_val = stride_bytes
+            fixed_stride = stride_val
+            if total_bytes is not None:
+                if total_bytes % stride_val != 0:
                     raise ValueError(
-                        f"slot {s_idx} length ({ent['length']}) exceeds stride_bytes ({fixed_stride})"
+                        f"total_file_bytes ({total_bytes}) is not divisible by stride_bytes ({stride_val})"
                     )
-                entries.append(ent)
-            return entries, get_total_bytes()
+                n_slots = total_bytes // stride_val
+                check_slots = sorted({idx for idx in (1, n_slots // 2, n_slots - 1) if 0 < idx < n_slots})
+                if check_slots:
+                    magics = run_batch(lambda idx: fetch_window(idx * stride_val, 4), check_slots)
+                    for s_idx, magic in zip(check_slots, magics):
+                        if magic != b"GRIB":
+                            raise ValueError(
+                                f"expected GRIB magic at slot {s_idx} (offset {s_idx * stride_val})"
+                            )
+        elif stride_bytes == "auto" and total_bytes is not None:
+            tail0 = hdr0[msg0_len:] if len(hdr0) > msg0_len else b""
+            if len(tail0) < 4:
+                tail0 = fetch_window(msg0_len, 4096)
+            pad_idx = tail0.find(b"GRIB")
+            if pad_idx != -1 and all(b == 0 for b in tail0[:pad_idx]):
+                cand = msg0_len + pad_idx
+                if cand > 0 and total_bytes % cand == 0:
+                    n_cand = total_bytes // cand
+                    check_slots = sorted({idx for idx in (1, n_cand // 2, n_cand - 1) if 0 < idx < n_cand})
+                    magics = (
+                        run_batch(lambda idx: fetch_window(idx * cand, 4), check_slots) if check_slots else []
+                    )
+                    if all(m == b"GRIB" for m in magics):
+                        fixed_stride = cand
+                        n_slots = n_cand
 
-        if n_slots <= max_probe_messages:
-            entries = [entry0]
-            for s_idx in range(1, n_slots):
-                ent, _ = probe_at(s_idx * fixed_stride, s_idx)
-                assert ent is not None
-                entries.append(ent)
-            return entries, total_bytes
+        if fixed_stride is not None:
+            fs = fixed_stride
 
-        def get_slot(s_idx: int) -> dict[str, Any]:
-            cached = probed_by_slot.get(s_idx)
-            if cached is not None:
-                return cached
-            ent, _ = probe_at(s_idx * fixed_stride, s_idx)
-            if ent is None:
-                raise ValueError(f"unexpected EOF probing slot {s_idx}")
-            probed_by_slot[s_idx] = ent
-            return ent
+            def probe_slot(s_idx: int) -> tuple[dict[str, Any] | None, bytes]:
+                return probe_at(s_idx * fs, s_idx)
 
-        t0 = _regular_time_key(entry0)
-        lo = 0
-        hi = 1
-        while hi < n_slots:
-            if _regular_time_key(get_slot(hi)) != t0:
-                break
-            lo = hi
-            hi *= 2
-        if hi >= n_slots:
-            if _regular_time_key(get_slot(n_slots - 1)) == t0:
+            if n_slots is None:
+                # No total_bytes exposed (e.g. custom headerless fetcher): probe sequentially by stride
+                entries = [entry0]
+                for s_idx in range(1, max_probe_messages):
+                    ent, _ = probe_slot(s_idx)
+                    if ent is None:
+                        break
+                    if int(ent["length"]) > fs:
+                        raise ValueError(f"slot {s_idx} length ({ent['length']}) exceeds stride_bytes ({fs})")
+                    entries.append(ent)
+                return entries, get_total_bytes()
+
+            if n_slots <= max_probe_messages:
+                rest = run_batch(probe_slot, list(range(1, n_slots)))
+                entries = [entry0]
+                for ent, _ in rest:
+                    assert ent is not None
+                    entries.append(ent)
+                return entries, total_bytes
+
+            def get_slot(s_idx: int) -> dict[str, Any]:
+                cached = probed_by_slot.get(s_idx)
+                if cached is not None:
+                    return cached
+                ent, _ = probe_slot(s_idx)
+                if ent is None:
+                    raise ValueError(f"unexpected EOF probing slot {s_idx}")
+                probed_by_slot[s_idx] = ent
+                return ent
+
+            def ensure_slots(indices: Sequence[int]) -> None:
+                missing = [idx for idx in dict.fromkeys(indices) if idx not in probed_by_slot]
+                if not missing:
+                    return
+                res = run_batch(probe_slot, missing)
+                for idx, (ent, _) in zip(missing, res):
+                    if ent is None:
+                        raise ValueError(f"unexpected EOF probing slot {idx}")
+                    probed_by_slot[idx] = ent
+
+            t0 = _regular_time_key(entry0)
+            lo = 0
+            hi = 1
+            while hi < n_slots:
+                if _regular_time_key(get_slot(hi)) != t0:
+                    break
+                lo = hi
+                hi *= 2
+            if hi >= n_slots:
+                if _regular_time_key(get_slot(n_slots - 1)) == t0:
+                    raise ValueError(
+                        "cannot infer regular structure: all slots share the same time key and exceed max_probe_messages"
+                    )
+                hi = n_slots - 1
+            while lo + 1 < hi:
+                mid = (lo + hi) // 2
+                if _regular_time_key(get_slot(mid)) == t0:
+                    lo = mid
+                else:
+                    hi = mid
+            slots_per_time = hi
+            if slots_per_time <= 0 or slots_per_time >= n_slots:
+                raise ValueError(f"cannot infer regular structure with slots_per_time={slots_per_time}")
+            if n_slots % slots_per_time != 0:
                 raise ValueError(
-                    "cannot infer regular structure: all slots share the same time key and exceed max_probe_messages"
+                    f"irregular fixed-stride structure: n_slots={n_slots} not divisible by slots_per_time={slots_per_time}"
                 )
-            hi = n_slots - 1
-        while lo + 1 < hi:
-            mid = (lo + hi) // 2
-            if _regular_time_key(get_slot(mid)) == t0:
-                lo = mid
-            else:
-                hi = mid
-        slots_per_time = hi
-        if slots_per_time <= 0 or slots_per_time >= n_slots:
-            raise ValueError(f"cannot infer regular structure with slots_per_time={slots_per_time}")
-        if n_slots % slots_per_time != 0:
-            raise ValueError(
-                f"irregular fixed-stride structure: n_slots={n_slots} not divisible by slots_per_time={slots_per_time}"
+            if slots_per_time > max(max_probe_messages * 16, 4096):
+                raise ValueError(f"slots_per_time={slots_per_time} exceeds regular-structure probe budget")
+
+            ensure_slots(list(range(1, slots_per_time)))
+            template = [probed_by_slot[j] for j in range(slots_per_time)]
+            for j, ent in enumerate(template):
+                if _regular_time_key(ent) != t0:
+                    raise ValueError(f"irregular time key at slot {j} within first block")
+
+            first_b1 = get_slot(slots_per_time)
+            if (
+                _regular_var_key(first_b1) != _regular_var_key(template[0])
+                or first_b1["length"] != template[0]["length"]
+            ):
+                raise ValueError("irregular inner variable cycle at second time block")
+            predict_time = _compute_time_progression(t0, _regular_time_key(first_b1))
+
+            n_times = n_slots // slots_per_time
+            anchor_blocks = sorted({b for b in (1, 2, n_times // 2, n_times - 1) if 1 <= b < n_times})
+            anchor_inners = sorted({0, slots_per_time // 2, slots_per_time - 1})
+            ensure_slots([b * slots_per_time + j for b in anchor_blocks for j in anchor_inners])
+            for b in anchor_blocks:
+                expected_t = predict_time(b)
+                for j in anchor_inners:
+                    ent = probed_by_slot[b * slots_per_time + j]
+                    if _regular_var_key(ent) != _regular_var_key(template[j]):
+                        raise ValueError(f"irregular variable at block {b}, inner slot {j}")
+                    if _regular_time_key(ent) != expected_t:
+                        raise ValueError(f"irregular time at block {b}, inner slot {j}: {ent!r}")
+                    if ent["length"] != template[j]["length"]:
+                        raise ValueError(f"irregular message length at block {b}, inner slot {j}")
+
+            return (
+                _build_inferred_regular_entries(n_slots, fs, template, probed_by_slot, predict_time),
+                total_bytes,
             )
-        if slots_per_time > max(max_probe_messages * 16, 4096):
-            raise ValueError(f"slots_per_time={slots_per_time} exceeds regular-structure probe budget")
 
-        template: list[dict[str, Any]] = [entry0]
-        for j in range(1, slots_per_time):
-            ent = get_slot(j)
-            if _regular_time_key(ent) != t0:
-                raise ValueError(f"irregular time key at slot {j} within first block")
-            template.append(ent)
-
-        first_b1 = get_slot(slots_per_time)
-        if (
-            _regular_var_key(first_b1) != _regular_var_key(template[0])
-            or first_b1["length"] != template[0]["length"]
-        ):
-            raise ValueError("irregular inner variable cycle at second time block")
-        predict_time = _compute_time_progression(t0, _regular_time_key(first_b1))
-
-        n_times = n_slots // slots_per_time
-        anchor_blocks = sorted({b for b in (1, 2, n_times // 2, n_times - 1) if 1 <= b < n_times})
-        anchor_inners = sorted({0, slots_per_time // 2, slots_per_time - 1})
-        for b in anchor_blocks:
-            expected_t = predict_time(b)
-            for j in anchor_inners:
-                ent = get_slot(b * slots_per_time + j)
-                if _regular_var_key(ent) != _regular_var_key(template[j]):
-                    raise ValueError(f"irregular variable at block {b}, inner slot {j}")
-                if _regular_time_key(ent) != expected_t:
-                    raise ValueError(f"irregular time at block {b}, inner slot {j}: {ent!r}")
-                if ent["length"] != template[j]["length"]:
-                    raise ValueError(f"irregular message length at block {b}, inner slot {j}")
-
-        return (
-            _build_inferred_regular_entries(n_slots, fixed_stride, template, probed_by_slot, predict_time),
-            total_bytes,
-        )
-
-    # Variable-stride sequential header-hop
-    entries = [entry0]
-    offset = int(entry0["offset"]) + msg0_len
-    while len(entries) < max_probe_messages:
-        tot = get_total_bytes()
-        if tot is not None and offset >= tot:
-            break
-        ent, _ = probe_at(offset, len(entries), allow_pad_skip=True)
-        if ent is None:
-            break
-        entries.append(ent)
-        offset = int(ent["offset"]) + int(ent["length"])
-    return entries, get_total_bytes()
+        # Variable-stride sequential header-hop
+        entries = [entry0]
+        offset = int(entry0["offset"]) + msg0_len
+        while len(entries) < max_probe_messages:
+            tot = get_total_bytes()
+            if tot is not None and offset >= tot:
+                break
+            ent, _ = probe_at(offset, len(entries), allow_pad_skip=True)
+            if ent is None:
+                break
+            entries.append(ent)
+            offset = int(ent["offset"]) + int(ent["length"])
+        return entries, get_total_bytes()
+    finally:
+        if owned_executor is not None:
+            owned_executor.shutdown(wait=True)
 
 
 def probe_remote_index(
@@ -3741,15 +3790,35 @@ def probe_remote_index(
     allow_env_proxy: bool = False,
     prefer_local: bool = False,
     definitions_path: Sequence[str | os.PathLike[str]] | None = None,
+    max_concurrency: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Discover GRIB message offsets and metadata via HTTP Range header probes without sidecars."""
+    """Discover GRIB message offsets and metadata via HTTP Range header probes without sidecars.
+
+    When ``max_concurrency`` is ``None`` (default), the built-in HTTP client uses up to
+    ``8`` concurrent Range requests for fixed-stride probing, while custom synchronous
+    ``fetcher`` callables default to ``1`` (single-threaded) unless an explicit
+    ``max_concurrency >= 1`` is set.
+    """
+    eff_max_concurrency = _resolve_sync_max_concurrency(
+        max_concurrency,
+        has_custom_fetcher=fetcher is not None,
+    )
     http_client = (
-        _HttpKeepAliveClient(_effective_timeout(connect_timeout, read_timeout), allow_env_proxy)
+        _ThreadSafeHttpKeepAlivePool(
+            _effective_timeout(connect_timeout, read_timeout),
+            allow_env_proxy,
+            max_size=eff_max_concurrency,
+        )
         if fetcher is None
         else None
     )
     observed_total: list[int | None] = [None]
+    state_lock = threading.Lock()
     defs_list = defs_list_or_none(definitions_path)
+
+    def get_total_bytes() -> int | None:
+        with state_lock:
+            return observed_total[0]
 
     def fetch_obj_range(byte_range: tuple[int, int]) -> bytes:
         if fetcher is not None:
@@ -3771,7 +3840,8 @@ def probe_remote_index(
         )
         tot = _extract_total_bytes_from_headers(status, hdrs, len(body))
         if tot is not None:
-            observed_total[0] = tot
+            with state_lock:
+                observed_total[0] = tot
         return body
 
     try:
@@ -3781,9 +3851,10 @@ def probe_remote_index(
             probe_bytes=probe_bytes,
             max_probe_messages=max_probe_messages,
             fetch_obj_range=fetch_obj_range,
-            get_total_bytes=lambda: observed_total[0],
+            get_total_bytes=get_total_bytes,
             prefer_local=prefer_local,
             defs_list=defs_list,
+            max_concurrency=eff_max_concurrency,
         )
         return entries
     finally:
@@ -4149,6 +4220,8 @@ def _resolve_remote_entries_sync(
     fetch_fn: Callable[[str, tuple[int, int] | None], bytes],
     fetch_obj_range: Callable[[tuple[int, int]], bytes],
     observed_total: list[int | None],
+    max_concurrency: int = 1,
+    executor: concurrent.futures.ThreadPoolExecutor | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
     idx_text_eff: str | None = None
     index_source: str
@@ -4176,6 +4249,8 @@ def _resolve_remote_entries_sync(
             get_total_bytes=lambda: observed_total[0],
             prefer_local=prefer_local,
             defs_list=defs_list,
+            max_concurrency=max_concurrency,
+            executor=executor,
         )
     else:
         last_err: Exception | None = None
@@ -4201,6 +4276,8 @@ def _resolve_remote_entries_sync(
                 get_total_bytes=lambda: observed_total[0],
                 prefer_local=prefer_local,
                 defs_list=defs_list,
+                max_concurrency=max_concurrency,
+                executor=executor,
             )
         else:
             assert last_err is not None
@@ -4522,6 +4599,7 @@ def open_remote(
             fetch_fn=fetch,
             fetch_obj_range=lambda rng: fetch(url, rng),
             observed_total=observed_total,
+            max_concurrency=eff_max_concurrency,
         )
         is_sliced = lat_slice is not None or lon_slice is not None
         matched = [dict(e) for e in _deduplicate_matched_spans(matched_raw, include_sub_index=is_sliced)]
@@ -5169,6 +5247,7 @@ def download_remote_grib(
             fetch_fn=fetch,
             fetch_obj_range=lambda rng: fetch(url, rng),
             observed_total=observed_total,
+            max_concurrency=eff_max_concurrency,
         )
 
         unique_entries = _deduplicate_matched_spans(matched)
@@ -7178,6 +7257,7 @@ def to_zarr_manifest_store(
             allow_env_proxy=allow_env_proxy,
             prefer_local=prefer_local,
             definitions_path=defs_list,
+            max_concurrency=max_concurrency,
         )
         if filter_by_keys:
             matcher = _compile_entry_matcher(filter_by_keys)
