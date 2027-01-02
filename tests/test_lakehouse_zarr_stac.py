@@ -1278,6 +1278,20 @@ def test_manifest_store_reuses_http_keepalive_connections(tmp_path: Path) -> Non
                 assert conc_store._http_pool is not None
                 assert len(conc_store._http_pool._clients) <= 3
 
+                # Concurrent burst over the default asyncio.to_thread executor stays bounded to max_concurrency.
+                stats["connections"] = 0
+                stats["requests"] = 0
+                with gribx.to_zarr_manifest_store(vjson, max_concurrency=3) as burst_store:
+                    burst_adapter = burst_store.as_zarr_store(max_concurrency=3)
+                    burst_keys = [(f"t/c/{i % num_chunks}/0/0", None) for i in range(64)]
+                    burst_out = asyncio.run(burst_adapter.get_partial_values(proto, burst_keys))
+                    assert len(burst_out) == 64
+                    assert stats["requests"] == 64
+                    assert 1 <= stats["connections"] <= 3
+                    assert burst_store._http_pool is not None
+                    assert len(burst_store._http_pool._idle) <= 3
+                    assert len(burst_store._http_pool._active) == 0
+
                 # Zarr open_zarr + xarray to_xarray parity on the same pooled store.
                 grp = conc_store.open_zarr(max_concurrency=3)
                 arr = grp["t"][:]
@@ -1290,6 +1304,7 @@ def test_manifest_store_reuses_http_keepalive_connections(tmp_path: Path) -> Non
                     expected = _make_field_f64(260.0 + i)
                     np.testing.assert_allclose(arr[i], expected, rtol=0.0, atol=1e-4)
                     np.testing.assert_allclose(xr_vals[i], expected, rtol=0.0, atol=1e-4)
+                assert 1 <= stats["connections"] <= 3
                 assert stats["connections"] < stats["requests"]
     finally:
         srv.shutdown()
@@ -1302,6 +1317,7 @@ def test_manifest_store_caches_s3_region_redirect(monkeypatch: pytest.MonkeyPatc
     blob, msgs, _, vjson = _build_remote_chunks_manifest(s3_url, num_chunks)
 
     host_hits: dict[str, int] = {}
+    hits_lock = threading.Lock()
 
     class _FakeResp:
         def __init__(self, status: int, headers: list[tuple[str, str]], body: bytes) -> None:
@@ -1327,7 +1343,8 @@ def test_manifest_store_caches_s3_region_redirect(monkeypatch: pytest.MonkeyPatc
             self._last_resp: _FakeResp | None = None
 
         def request(self, method: str, path: str, headers: dict[str, str] | None = None) -> None:
-            host_hits[self.host] = host_hits.get(self.host, 0) + 1
+            with hits_lock:
+                host_hits[self.host] = host_hits.get(self.host, 0) + 1
             if self.host == "demo-bucket.s3.amazonaws.com":
                 self._last_resp = _FakeResp(
                     301,
@@ -1364,6 +1381,270 @@ def test_manifest_store_caches_s3_region_redirect(monkeypatch: pytest.MonkeyPatc
             assert store.read_chunk_bytes("t", f"{i}.0.0") == msgs[i]
         assert host_hits.get("demo-bucket.s3.amazonaws.com") == 1
         assert host_hits.get("demo-bucket.s3.us-west-2.amazonaws.com") == num_chunks
+
+    # Concurrent threads share the cached redirect without corrupting pool state.
+    host_hits.clear()
+    with gribx.to_zarr_manifest_store(vjson, max_concurrency=4) as conc_store:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(
+                pool.map(lambda i: conc_store.read_chunk_bytes("t", f"{i}.0.0"), range(num_chunks))
+            )
+        assert results == msgs
+        assert host_hits.get("demo-bucket.s3.us-west-2.amazonaws.com") == num_chunks
+        assert host_hits.get("demo-bucket.s3.amazonaws.com", 0) >= 1
+
+
+def test_manifest_store_pickle_deepcopy_fork_and_closed_scope(tmp_path: Path) -> None:
+    import copy
+    import pickle
+
+    num_chunks = 2
+    blob, msgs, _, placeholder_vjson = _build_remote_chunks_manifest(
+        "http://placeholder.invalid/serial.grib2", num_chunks
+    )
+    local_file = tmp_path / "serial.grib2"
+    local_file.write_bytes(blob)
+    local_vjson = placeholder_vjson.replace("http://placeholder.invalid/serial.grib2", local_file.as_uri())
+
+    # Open local store is picklable and deepcopyable; closed store stays closed after unpickling.
+    store = gribx.to_zarr_manifest_store(local_vjson)
+    restored = pickle.loads(pickle.dumps(store))
+    assert restored.read_chunk_bytes("t", "0.0.0") == msgs[0]
+    cloned = copy.deepcopy(store)
+    assert cloned.read_chunk_bytes("t", "1.0.0") == msgs[1]
+    store.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        store.read_chunk_bytes("t", "0.0.0")
+    closed_restored = pickle.loads(pickle.dumps(store))
+    with pytest.raises(RuntimeError, match="closed"):
+        closed_restored.read_chunk_bytes("t", "0.0.0")
+
+    # Custom-fetcher store also rejects reads after close().
+    custom_store = gribx.to_zarr_manifest_store(
+        local_vjson,
+        fetcher=lambda _u, rng: blob[rng[0] : rng[1] + 1],
+    )
+    custom_store.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        custom_store.read_chunk_bytes("t", "0.0.0")
+
+    # Remote store remains picklable/deepcopyable even after activating its HTTP pool,
+    # and post-fork child discards parent sockets instead of sharing FDs/TLS state.
+    srv, url, _ = _start_range_http_server(blob, keep_alive=True)
+    vjson = placeholder_vjson.replace("http://placeholder.invalid/serial.grib2", url)
+    try:
+        with gribx.to_zarr_manifest_store(vjson) as rstore:
+            assert rstore.read_chunk_bytes("t", "0.0.0") == msgs[0]
+            assert rstore._http_pool is not None
+            assert len(rstore._http_pool._idle) == 1
+            parent_client = rstore._http_pool._idle[0]
+            r_unpickled = pickle.loads(pickle.dumps(rstore))
+            try:
+                assert r_unpickled._http_pool is None
+                assert r_unpickled.read_chunk_bytes("t", "1.0.0") == msgs[1]
+            finally:
+                r_unpickled.close()
+
+            if hasattr(os, "fork"):
+                read_fd, write_fd = os.pipe()
+                pid = os.fork()
+                if pid == 0:
+                    try:
+                        os.close(read_fd)
+                        assert rstore._http_pool is not None
+                        child_client, child_gen = rstore._http_pool._checkout_client()
+                        rstore._http_pool._checkin_client(child_client, child_gen)
+                        ok = (
+                            child_client is not parent_client
+                            and rstore.read_chunk_bytes("t", "1.0.0") == msgs[1]
+                        )
+                        os.write(write_fd, b"OK" if ok else b"FAIL")
+                    except BaseException as exc:
+                        os.write(write_fd, f"ERR:{exc}".encode())
+                    finally:
+                        os.close(write_fd)
+                        os._exit(0)
+                os.close(write_fd)
+                child_msg = os.read(read_fd, 4096)
+                os.close(read_fd)
+                _, status = os.waitpid(pid, 0)
+                assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
+                assert child_msg == b"OK", child_msg
+                assert rstore.read_chunk_bytes("t", "0.0.0") == msgs[0]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_http_keepalive_error_body_retries_redirects_ssl_eof_and_proxy_isolation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ssl
+    import urllib.error
+
+    from gribx.remote import _ThreadSafeHttpKeepAlivePool
+
+    # 1. HTTP 401/403/404 preserve response body and do not retry; 429/503 retry and succeed.
+    req_counts: dict[str, int] = {}
+
+    class _StatusHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self) -> None:
+            req_counts[self.path] = req_counts.get(self.path, 0) + 1
+            count = req_counts[self.path]
+            if self.path in ("/e401", "/e403", "/e404"):
+                code = int(self.path[2:])
+                body = f"denied-{code}".encode()
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.path in ("/r429", "/r503") and count == 1:
+                code = int(self.path[2:])
+                body = b"retry-me"
+                self.send_response(code)
+                self.send_header("Retry-After", "0")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.path in ("/redir302", "/redir307"):
+                self.send_response(int(self.path[6:]))
+                self.send_header("Location", "/final")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            body = b"payload-ok"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), _StatusHandler)
+    srv.daemon_threads = True
+    port = srv.server_address[1]
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{port}"
+    pool = _ThreadSafeHttpKeepAlivePool(timeout=5.0, allow_env_proxy=False)
+    try:
+        # Bogus proxy env vars must be ignored when allow_env_proxy=False.
+        monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+        monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+        monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
+        monkeypatch.setenv("https_proxy", "http://127.0.0.1:1")
+
+        for code in (401, 403, 404):
+            with pytest.raises(urllib.error.HTTPError) as exc_info:
+                pool.fetch(f"{base}/e{code}", None, max_retries=2, retry_backoff=0.0)
+            assert exc_info.value.code == code
+            assert exc_info.value.read() == f"denied-{code}".encode()
+            assert req_counts[f"/e{code}"] == 1
+
+        for code in (429, 503):
+            body, _ = pool.fetch(f"{base}/r{code}", None, max_retries=2, retry_backoff=0.0)
+            assert body == b"payload-ok"
+            assert req_counts[f"/r{code}"] == 2
+
+        for code in (302, 307):
+            req_counts["/final"] = 0
+            body, _ = pool.fetch(f"{base}/redir{code}", None, max_retries=1, retry_backoff=0.0)
+            assert body == b"payload-ok"
+            assert req_counts[f"/redir{code}"] == 1
+            assert req_counts["/final"] == 1
+    finally:
+        pool.close()
+        srv.shutdown()
+        srv.server_close()
+
+    # 2. Reused HTTPS socket hitting ssl.SSLEOFError reconnects once; cert error fails immediately.
+    tls_calls = 0
+
+    class _FakeTlsResp:
+        status = 200
+        reason = "OK"
+        will_close = False
+        headers = http.client.HTTPMessage()
+
+        def getheaders(self) -> list[tuple[str, str]]:
+            return [("Content-Length", "2")]
+
+        def read(self) -> bytes:
+            return b"ok"
+
+    class _FakeTlsConn:
+        def __init__(self, host: str, timeout: float | None = None) -> None:
+            self.host = host
+            self.timeout = timeout
+
+        def request(self, method: str, path: str, headers: dict[str, str] | None = None) -> None:
+            nonlocal tls_calls
+            tls_calls += 1
+            if path == "/eof" and tls_calls == 2:
+                raise ssl.SSLEOFError("EOF occurred in violation of protocol")
+            if path == "/cert":
+                raise ssl.SSLCertVerificationError("certificate verify failed")
+
+        def getresponse(self) -> _FakeTlsResp:
+            return _FakeTlsResp()
+
+        def close(self) -> None:
+            return
+
+    monkeypatch.setattr(http.client, "HTTPSConnection", _FakeTlsConn)
+    tls_pool = _ThreadSafeHttpKeepAlivePool(timeout=5.0, allow_env_proxy=False)
+    try:
+        body, _ = tls_pool.fetch("https://example.invalid/eof", None, max_retries=0, retry_backoff=0.0)
+        assert body == b"ok"
+        body2, _ = tls_pool.fetch("https://example.invalid/eof", None, max_retries=0, retry_backoff=0.0)
+        assert body2 == b"ok"
+        assert tls_calls == 3  # initial + stale EOF + fresh retry
+
+        tls_calls = 0
+        with pytest.raises(ssl.SSLCertVerificationError):
+            tls_pool.fetch("https://example.invalid/cert", None, max_retries=2, retry_backoff=0.0)
+        assert tls_calls == 1
+    finally:
+        tls_pool.close()
+
+
+def test_http_keepalive_client_close_is_thread_safe() -> None:
+    from gribx.remote import _HttpKeepAliveClient
+
+    client = _HttpKeepAliveClient(timeout=2.0, allow_env_proxy=False)
+    stop = threading.Event()
+    errors: list[BaseException] = []
+
+    def _mutate() -> None:
+        i = 0
+        while not stop.is_set():
+            key = ("http", f"host-{i % 16}.invalid")
+            with client._conns_lock:
+                client._conns[key] = http.client.HTTPConnection(key[1], timeout=1.0)
+            i += 1
+
+    def _closer() -> None:
+        for _ in range(50):
+            try:
+                client.close()
+            except BaseException as exc:
+                errors.append(exc)
+                return
+
+    t_mut = threading.Thread(target=_mutate)
+    t_close = threading.Thread(target=_closer)
+    t_mut.start()
+    t_close.start()
+    t_close.join()
+    stop.set()
+    t_mut.join()
+    client.close()
+    assert not errors
 
 
 def test_manifest_store_http_pool_lifecycle_and_multi_loop_pruning() -> None:
