@@ -1680,7 +1680,10 @@ def _datatree_from_groups_dict(groups_dict: dict[str, xr.Dataset]) -> Any:
         if dt_cls is None:
             for ds in groups_dict.values():
                 ds.close()
-            raise ImportError("xarray>=2024.10 with DataTree is required for open_datatree()")
+            raise ImportError(
+                "xarray>=2024.10 with DataTree is required for open_datatree() / FieldList.to_datatree(); "
+                "upgrade with: pip install 'xarray>=2024.10'"
+            )
         return dt_cls.from_dict(groups_dict)
 
 

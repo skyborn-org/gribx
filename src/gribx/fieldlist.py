@@ -350,6 +350,25 @@ def _sort_key_atom(val: Any) -> tuple[int, int, Any]:
     return (0, 3, str(val))
 
 
+def _parse_order_spec(spec: Any) -> tuple[bool, dict[Any, int] | None]:
+    """Parse a mapping/kwarg ``order_by`` specification into ``(is_asc, custom_rank_map)``."""
+    if isinstance(spec, bool):
+        return spec, None
+    if isinstance(spec, str):
+        d_low = spec.lower()
+        if d_low in ("asc", "ascending"):
+            return True, None
+        if d_low in ("desc", "descending"):
+            return False, None
+        raise ValueError(f"unsupported sort direction {spec!r}")
+    if isinstance(spec, (list, tuple)):
+        rank: dict[Any, int] = {}
+        for idx, val in enumerate(spec):
+            rank.setdefault(val, idx)
+        return True, rank
+    raise TypeError(f"unsupported sort direction {spec!r}")
+
+
 def _is_rust_filter_scalar(val: Any) -> bool:
     return isinstance(val, (str, int, float)) and not isinstance(val, bool)
 
@@ -1826,54 +1845,76 @@ class FieldList(Sequence[Field]):
         self,
         *keys: str | Sequence[str] | Mapping[str, Any],
         ascending: bool | Sequence[bool] = True,
+        **kwargs: Any,
     ) -> FieldList:
-        """Return a lazily reordered ``FieldList`` sorted by metadata ``keys``."""
-        if not self._entries:
-            return FieldList()
-
+        """Return a lazily reordered ``FieldList`` sorted by metadata keys, directions, or value lists."""
         key_list: list[str] = []
         asc_list: list[bool] = []
+        rank_list: list[dict[Any, int] | None] = []
+
         if len(keys) == 1 and isinstance(keys[0], Mapping):
-            for k, direction in keys[0].items():
+            for k, spec in keys[0].items():
+                is_asc, rank = _parse_order_spec(spec)
                 key_list.append(str(k))
-                if isinstance(direction, bool):
-                    asc_list.append(direction)
-                elif isinstance(direction, str):
-                    d_low = direction.lower()
-                    if d_low in ("asc", "ascending"):
-                        asc_list.append(True)
-                    elif d_low in ("desc", "descending"):
-                        asc_list.append(False)
-                    else:
-                        raise ValueError(f"unsupported sort direction {direction!r}")
-                else:
-                    raise TypeError(f"unsupported sort direction {direction!r}")
-        else:
+                asc_list.append(is_asc)
+                rank_list.append(rank)
+        elif keys:
             if len(keys) == 1 and isinstance(keys[0], (list, tuple)):
-                key_list = [str(k) for k in keys[0]]
+                pos_keys = [str(k) for k in keys[0]]
             else:
-                key_list = [str(k) for k in keys]
-            if not key_list:
-                raise ValueError("at least one metadata key is required for order_by()")
+                pos_keys = [str(k) for k in keys]
             if isinstance(ascending, bool):
-                asc_list = [ascending] * len(key_list)
+                pos_asc = [ascending] * len(pos_keys)
             else:
-                asc_list = [bool(a) for a in ascending]
-                if len(asc_list) != len(key_list):
+                pos_asc = [bool(a) for a in ascending]
+                if len(pos_asc) != len(pos_keys):
                     raise ValueError(
-                        f"ascending length {len(asc_list)} must match keys length {len(key_list)}"
+                        f"ascending length {len(pos_asc)} must match keys length {len(pos_keys)}"
                     )
+            key_list.extend(pos_keys)
+            asc_list.extend(pos_asc)
+            rank_list.extend([None] * len(pos_keys))
+
+        for k, spec in kwargs.items():
+            is_asc, rank = _parse_order_spec(spec)
+            key_list.append(str(k))
+            asc_list.append(is_asc)
+            rank_list.append(rank)
+
+        if not key_list:
+            raise ValueError("at least one metadata key is required for order_by()")
+        if not self._entries:
+            return FieldList()
 
         rows = self._eval_keys_per_entry(key_list, default=None)
         order = list(range(len(self._entries)))
         # Multi-pass stable sort from least-significant key to most-significant key.
         for col_idx in range(len(key_list) - 1, -1, -1):
-            is_asc = asc_list[col_idx]
+            rank_map = rank_list[col_idx]
+            if rank_map is not None:
 
-            def _col_key(pos: int, c: int = col_idx) -> tuple[Any, ...]:
-                return _sort_key_atom(rows[pos][c])
+                def _custom_key(
+                    pos: int,
+                    c: int = col_idx,
+                    rmap: dict[Any, int] = rank_map,
+                ) -> tuple[Any, ...]:
+                    val = rows[pos][c]
+                    try:
+                        r = rmap.get(val)
+                    except TypeError:
+                        r = None
+                    if r is not None:
+                        return (0, r)
+                    return (1, _sort_key_atom(val))
 
-            order.sort(key=_col_key, reverse=not is_asc)
+                order.sort(key=_custom_key)
+            else:
+                is_asc = asc_list[col_idx]
+
+                def _col_key(pos: int, c: int = col_idx) -> tuple[Any, ...]:
+                    return _sort_key_atom(rows[pos][c])
+
+                order.sort(key=_col_key, reverse=not is_asc)
 
         sorted_entries = [self._entries[pos] for pos in order]
         return FieldList._from_parts(self._sources, sorted_entries)
@@ -1922,6 +1963,30 @@ class FieldList(Sequence[Field]):
                 vals.sort(key=_sort_key_atom)
             out[key] = vals
         return out
+
+    def unique(
+        self,
+        *keys: str | Sequence[str],
+        sort: bool = True,
+    ) -> list[Any] | dict[str, list[Any]]:
+        """Return unique metadata values (``list`` for one string key, ``dict`` for multiple or all keys)."""
+        if len(keys) == 1 and isinstance(keys[0], str):
+            key = keys[0]
+            return self.unique_values(key, sort=sort)[key]
+        flat_keys: list[str] = []
+        for item in keys:
+            if isinstance(item, str):
+                flat_keys.append(item)
+            else:
+                flat_keys.extend(str(k) for k in item)
+        return self.unique_values(*flat_keys, sort=sort)
+
+    def get(self, key: str, default: Any = None) -> list[Any]:
+        """Return metadata values for ``key`` across all fields, using ``default`` when absent."""
+        if not self._entries:
+            return []
+        rows = self._eval_keys_per_entry((key,), default=default)
+        return [row[0] for row in rows]
 
     def metadata(
         self,
@@ -2106,6 +2171,85 @@ class FieldList(Sequence[Field]):
     def values(self) -> Any:
         """Decoded stacked ``float32`` NumPy array for all fields in this list."""
         return self.to_numpy()
+
+    def _validate_uniform_grid(self, method: str) -> tuple[Any, Any]:
+        """Validate uniform grid geometry across entries and return ``(latitudes, longitudes)``."""
+        import numpy as np
+
+        md5_rows = self._eval_keys_per_entry(("md5GridSection",), default=None)
+        md5_vals = [row[0] for row in md5_rows]
+        if all(is_usable_grid_md5(v) for v in md5_vals) and len(set(md5_vals)) == 1:
+            return self[0].latlons()
+
+        shapes = self._resolve_entry_shapes()
+        unique_shapes = set(shapes)
+        if len(unique_shapes) != 1:
+            raise ValueError(
+                f"FieldList.{method}() requires a uniform grid across all fields; "
+                f"got shapes {sorted(unique_shapes)}. Filter with .sel(...) or .group_by(...) first."
+            )
+
+        lat0, lon0 = self[0].latlons()
+        seen_sigs: set[str] = set()
+        if is_usable_grid_md5(md5_vals[0]):
+            seen_sigs.add(str(md5_vals[0]))
+        for idx, md5_val in enumerate(md5_vals[1:], start=1):
+            sig = str(md5_val) if is_usable_grid_md5(md5_val) else None
+            if sig is not None and sig in seen_sigs:
+                continue
+            lat_i, lon_i = self[idx].latlons()
+            if (
+                lat_i.shape != lat0.shape
+                or lon_i.shape != lon0.shape
+                or not np.allclose(lat_i, lat0, rtol=0.0, atol=1e-6, equal_nan=True)
+                or not np.allclose(lon_i, lon0, rtol=0.0, atol=1e-6, equal_nan=True)
+            ):
+                raise ValueError(
+                    f"FieldList.{method}() requires a uniform grid across all fields; "
+                    "found heterogeneous grid coordinates. Filter with .sel(...) or .group_by(...) first."
+                )
+            if sig is not None:
+                seen_sigs.add(sig)
+        return lat0, lon0
+
+    def latlons(self, *, flatten: bool = False) -> tuple[Any, Any]:
+        """Return ``(latitudes, longitudes)`` NumPy arrays for a uniform-grid ``FieldList``."""
+        import numpy as np
+
+        if not self._entries:
+            return np.empty((0,), dtype=np.float64), np.empty((0,), dtype=np.float64)
+        lats, lons = self._validate_uniform_grid("latlons")
+        if flatten:
+            return lats.ravel(), lons.ravel()
+        return lats, lons
+
+    def data(
+        self,
+        dtype: Any = "float64",
+        *,
+        missing_value: float = float("nan"),
+        flatten: bool = False,
+        apply_alternative_row_scan: bool | None = None,
+    ) -> Any:
+        """Return stacked ``[lat, lon, *values]`` NumPy array of shape ``(2 + len(self), *grid_shape)``."""
+        import numpy as np
+
+        np_dt, _, _ = _normalize_dtype("float64" if dtype is None else dtype)
+        if not self._entries:
+            return np.empty((0,), dtype=np_dt)
+        lats, lons = self._validate_uniform_grid("data")
+        if flatten:
+            lats = lats.ravel()
+            lons = lons.ravel()
+        vals = self.to_numpy(
+            dtype=np_dt,
+            missing_value=missing_value,
+            flatten=flatten,
+            apply_alternative_row_scan=apply_alternative_row_scan,
+        )
+        lat_arr = np.asarray(lats, dtype=np_dt)[np.newaxis, ...]
+        lon_arr = np.asarray(lons, dtype=np_dt)[np.newaxis, ...]
+        return np.concatenate((lat_arr, lon_arr, vals), axis=0)
 
     def _is_intact_single_file(self) -> str | None:
         if len(self._sources) != 1:
@@ -2454,19 +2598,68 @@ class FieldList(Sequence[Field]):
             open_kwargs["backend_kwargs"] = bk
         return open_dataset(source, **open_kwargs)
 
+    def _to_datasets_single_index(
+        self,
+        bk: dict[str, Any],
+        decode_kwargs: dict[str, Any],
+        forward_kwargs: dict[str, Any],
+    ) -> list[Any]:
+        """Build merged ``xr.Dataset`` list reusing this single-source ``GribIndex``."""
+        from .xarray_plugin import (
+            _prune_preferred_chunks,
+            _raw_open_datasets_from_index,
+            apply_preferred_chunks,
+            merge_datasets,
+        )
+
+        squeeze = bk.get("squeeze", True)
+        bk["squeeze"] = False
+        chunks = forward_kwargs.get("chunks")
+        root_index = self._build_single_source_field_index(bk)
+        base_fbk = dict(bk.get("filter_by_keys") or {})
+        source_label = self._sources[0].label
+
+        raw_datasets: list[Any] = []
+        for param_id, param_index in sorted(root_index.partition_by("paramId"), key=lambda item: item[0]):
+            param_bk = bk.copy()
+            param_fbk = dict(base_fbk)
+            param_fbk["paramId"] = param_id
+            param_bk["filter_by_keys"] = param_fbk
+            raw_datasets.extend(
+                _raw_open_datasets_from_index(param_index, source_label, param_bk, decode_kwargs)
+            )
+
+        type_of_level_datasets: dict[str, list[Any]] = {}
+        for ds in raw_datasets:
+            seen_types: set[str] = set()
+            for _, da in ds.data_vars.items():
+                type_of_level = da.attrs.get("GRIB_typeOfLevel", "undef")
+                if type_of_level not in seen_types:
+                    seen_types.add(type_of_level)
+                    type_of_level_datasets.setdefault(type_of_level, []).append(ds)
+
+        merged: list[Any] = []
+        for type_of_level in sorted(type_of_level_datasets):
+            for ds in merge_datasets(
+                type_of_level_datasets[type_of_level],
+                join="exact",
+                combine_attrs="identical",
+                compat="no_conflicts",
+            ):
+                out = ds.squeeze() if squeeze else ds
+                if squeeze:
+                    _prune_preferred_chunks(out)
+                if chunks is not None:
+                    out = apply_preferred_chunks(out, chunks)
+                merged.append(out)
+        return merged
+
     def to_datasets(self, **kwargs: Any) -> list[Any]:
         """Convert a possibly heterogeneous ``FieldList`` into ``list[xr.Dataset]`` via :func:`gribx.open_datasets`."""
         if not self._entries:
             return []
         self._materialize_catalog_sources()
-        from .xarray_plugin import (
-            _merge_open_kwargs,
-            _prune_preferred_chunks,
-            _raw_open_datasets_from_index,
-            apply_preferred_chunks,
-            merge_datasets,
-            open_datasets,
-        )
+        from .xarray_plugin import _merge_open_kwargs, open_datasets
 
         bk, decode_kwargs, forward_kwargs = _merge_open_kwargs(
             kwargs,
@@ -2474,47 +2667,7 @@ class FieldList(Sequence[Field]):
         )
 
         if self._can_reuse_single_index(bk):
-            squeeze = bk.get("squeeze", True)
-            bk["squeeze"] = False
-            chunks = forward_kwargs.get("chunks")
-            root_index = self._build_single_source_field_index(bk)
-            base_fbk = dict(bk.get("filter_by_keys") or {})
-            source_label = self._sources[0].label
-
-            raw_datasets: list[Any] = []
-            for param_id, param_index in sorted(root_index.partition_by("paramId"), key=lambda item: item[0]):
-                param_bk = bk.copy()
-                param_fbk = dict(base_fbk)
-                param_fbk["paramId"] = param_id
-                param_bk["filter_by_keys"] = param_fbk
-                raw_datasets.extend(
-                    _raw_open_datasets_from_index(param_index, source_label, param_bk, decode_kwargs)
-                )
-
-            type_of_level_datasets: dict[str, list[Any]] = {}
-            for ds in raw_datasets:
-                seen_types: set[str] = set()
-                for _, da in ds.data_vars.items():
-                    type_of_level = da.attrs.get("GRIB_typeOfLevel", "undef")
-                    if type_of_level not in seen_types:
-                        seen_types.add(type_of_level)
-                        type_of_level_datasets.setdefault(type_of_level, []).append(ds)
-
-            merged: list[Any] = []
-            for type_of_level in sorted(type_of_level_datasets):
-                for ds in merge_datasets(
-                    type_of_level_datasets[type_of_level],
-                    join="exact",
-                    combine_attrs="identical",
-                    compat="no_conflicts",
-                ):
-                    out = ds.squeeze() if squeeze else ds
-                    if squeeze:
-                        _prune_preferred_chunks(out)
-                    if chunks is not None:
-                        out = apply_preferred_chunks(out, chunks)
-                    merged.append(out)
-            return merged
+            return self._to_datasets_single_index(bk, decode_kwargs, forward_kwargs)
 
         intact_path = self._is_intact_single_file()
         source: Any = intact_path if intact_path is not None else [f.raw_message_bytes() for f in self]
@@ -2522,6 +2675,77 @@ class FieldList(Sequence[Field]):
         if bk:
             open_kwargs["backend_kwargs"] = bk
         return open_datasets(source, **open_kwargs)
+
+    def to_datatree(
+        self,
+        *,
+        group: str | None = None,
+        filter_by_keys: Mapping[str, Any] | None = None,
+        backend_kwargs: Mapping[str, Any] | None = None,
+        cf_grid_mapping: bool = False,
+        **kwargs: Any,
+    ) -> Any:
+        """Convert this ``FieldList`` into an ``xarray.DataTree`` via :func:`gribx.open_datatree`."""
+        from .xarray_plugin import (
+            _build_datatree_groups_dict,
+            _datatree_from_groups_dict,
+            _merge_open_kwargs,
+            open_datatree,
+        )
+
+        if not self._entries:
+            return _datatree_from_groups_dict(_build_datatree_groups_dict([], group=group))
+
+        self._materialize_catalog_sources()
+        merged_kwargs = dict(kwargs)
+        if filter_by_keys is not None:
+            existing_fbk = merged_kwargs.get("filter_by_keys")
+            combined_fbk = dict(existing_fbk) if isinstance(existing_fbk, Mapping) else {}
+            combined_fbk.update(filter_by_keys)
+            merged_kwargs["filter_by_keys"] = combined_fbk
+
+        bk, decode_kwargs, forward_kwargs = _merge_open_kwargs(
+            merged_kwargs,
+            backend_kwargs=backend_kwargs,
+            cf_grid_mapping=cf_grid_mapping,
+            caller="to_datatree",
+        )
+
+        if self._can_reuse_single_index(bk):
+            datasets = self._to_datasets_single_index(bk, decode_kwargs, forward_kwargs)
+            return _datatree_from_groups_dict(_build_datatree_groups_dict(datasets, group=group))
+
+        intact_path = self._is_intact_single_file()
+        source: Any = intact_path if intact_path is not None else [f.raw_message_bytes() for f in self]
+        open_kwargs: dict[str, Any] = {**decode_kwargs, **forward_kwargs}
+        if bk:
+            open_kwargs["backend_kwargs"] = bk
+        return open_datatree(source, group=group, **open_kwargs)
+
+    def to_pandas(
+        self,
+        latitude: float | None = None,
+        longitude: float | None = None,
+        *,
+        columns: str | Sequence[str] | None = None,
+        include_datetime: bool = True,
+        dtype: Any = "float64",
+        missing_value: float = float("nan"),
+        **kwargs: Any,
+    ) -> Any:
+        """Convert this ``FieldList`` (full grid or single nearest point) into a ``pandas.DataFrame``."""
+        from ._pandas_export import fieldlist_to_pandas
+
+        return fieldlist_to_pandas(
+            self,
+            latitude=latitude,
+            longitude=longitude,
+            columns=columns,
+            include_datetime=include_datetime,
+            dtype=dtype,
+            missing_value=missing_value,
+            **kwargs,
+        )
 
     def _repr_summary(
         self,
