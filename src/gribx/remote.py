@@ -9480,12 +9480,13 @@ class RemoteGribIndex:
             display_path,
             format_range_or_list,
             format_value_list,
+            sanitize_display_url,
         )
 
         if self._url:
-            clean_url = self._url.split("?", 1)[0].split("#", 1)[0]
+            clean_url = sanitize_display_url(self._url)
             subtitle = display_path(clean_url) or clean_url
-            source_label = self._url
+            source_label = clean_url
         elif self._source is not None:
             source_label = type(self._source).__name__
             subtitle = source_label

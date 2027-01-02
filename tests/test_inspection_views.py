@@ -295,6 +295,8 @@ def test_remote_grib_index_repr_html_closed_and_zero_io() -> None:
     text = repr(ridx)
     html_out = ridx._repr_html_()
     assert "gribx.RemoteGribIndex" in text
+    assert "secret" not in text
+    assert "secret" not in html_out
     assert "15 messages" in text
     assert "GRIB2" in text
     assert "... (3 more)" in text
@@ -403,3 +405,44 @@ def test_grib_manifest_store_repr_html_closed_and_zero_io() -> None:
     assert "CLOSED" in closed_text
     assert "CLOSED" in closed_html
     assert "gx-badge-closed" in closed_html
+
+
+def test_repr_sanitizes_url_credentials_query_and_fragment() -> None:
+    from gribx._repr import display_path, sanitize_display_url
+    from gribx.fieldlist import Field, _SourceRef
+    from gribx.remote import RemoteGribIndex
+
+    raw_url = "https://alice:TOPSECRET@example.com:8443/data/run.grib2?X-Amz-Signature=SIGVAL#fragval"
+    clean = sanitize_display_url(raw_url)
+    assert clean == "https://example.com:8443/data/run.grib2"
+    assert display_path(raw_url) == "run.grib2"
+    assert display_path("https://alice:TOPSECRET@example.com/?token=SIGVAL") == "example.com"
+
+    idx = RemoteGribIndex(
+        object(),  # type: ignore[arg-type]
+        [(0, 100, 0)],
+        None,
+        url=raw_url,
+    )
+    for rendered in (repr(idx), idx._repr_html_()):
+        assert "https://example.com:8443/data/run.grib2" in rendered
+        for secret in ("alice", "TOPSECRET", "SIGVAL", "fragval"):
+            assert secret not in rendered
+
+    class _DummyIndex:
+        def metadata(self, i: int) -> dict[str, object]:
+            return {"shortName": "t", "typeOfLevel": "surface", "level": 0, "gridType": "regular_ll"}
+
+        def sub_index(self, i: int) -> int:
+            return i
+
+    src = _SourceRef(_DummyIndex(), raw_url)
+    field = Field(
+        src,
+        0,
+        _meta_cache={"shortName": "t", "typeOfLevel": "surface", "level": 0, "Ni": 2, "Nj": 2},
+    )
+    html_out = field._repr_html_()
+    assert "run.grib2" in html_out
+    for secret in ("alice", "TOPSECRET", "SIGVAL", "fragval"):
+        assert secret not in html_out

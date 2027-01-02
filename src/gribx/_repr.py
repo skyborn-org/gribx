@@ -169,12 +169,34 @@ def format_range_or_list(values: Sequence[Any], *, max_items: int = 6) -> str:
     return f"{values[0]} .. {values[-1]} ({len(values)} unique)"
 
 
+def sanitize_display_url(url: str) -> str:
+    """Strip userinfo, query parameters, and fragments from a URL for safe display."""
+    if "://" not in url:
+        return url.split("?", 1)[0].split("#", 1)[0]
+    import urllib.parse
+
+    parsed = urllib.parse.urlsplit(url)
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    netloc = f"{host}:{port}" if port is not None else host
+    return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
+
+
 def display_path(path: str | None) -> str | None:
-    """Return a concise display label for a database or file path."""
+    """Return a concise display label for a database path, file path, or URL."""
     if not path:
         return None
     if path == ":memory:":
         return ":memory:"
+    if "://" in path:
+        clean = sanitize_display_url(path)
+        base = os.path.basename(clean.rstrip("/"))
+        return base or clean
     base = os.path.basename(path.rstrip("/"))
     return base or path
 

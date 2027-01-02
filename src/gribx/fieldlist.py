@@ -1188,7 +1188,7 @@ class Field:
         if grid_type:
             fields.append(("gridType", str(grid_type)))
         fields.append(("shape", str(shape)))
-        src_label = display_path(self.source) or self.source
+        src_label = display_path(self.source)
         if src_label:
             fields.append(("source", src_label))
         return render_html_card("gribx.Field", subtitle=sn, badges=badges, fields=fields)
