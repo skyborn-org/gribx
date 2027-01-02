@@ -190,6 +190,161 @@ def test_open_datatree_disambiguates_same_type_of_level_siblings(tmp_path: Path)
         np.testing.assert_allclose(dt["heightAboveGround_10"].ds[u10_key].to_numpy(), 10.0, atol=1e-2)
 
 
+def test_open_dataset_group_selection_and_backward_compat(tmp_path: Path) -> None:
+    from gribx.xarray_plugin import GribxBackendEntrypoint
+
+    assert "group" in GribxBackendEntrypoint.open_dataset_parameters
+
+    sfc_vals = np.linspace(280.0, 291.0, 12, dtype=np.float64).reshape(3, 4)
+    pl_500 = np.linspace(250.0, 261.0, 12, dtype=np.float64).reshape(3, 4)
+    pl_850 = np.linspace(270.0, 281.0, 12, dtype=np.float64).reshape(3, 4)
+    pl_u500 = np.linspace(10.0, 21.0, 12, dtype=np.float64).reshape(3, 4)
+    pl_u850 = np.linspace(5.0, 16.0, 12, dtype=np.float64).reshape(3, 4)
+
+    payload = b"".join(
+        [
+            _encode_g2_grid(sfc_vals, shortName="sp", typeOfLevel="surface", level=0),
+            _encode_g2_grid(pl_500, shortName="t", typeOfLevel="isobaricInhPa", level=500),
+            _encode_g2_grid(pl_850, shortName="t", typeOfLevel="isobaricInhPa", level=850),
+            _encode_g2_grid(pl_u500, shortName="u", typeOfLevel="isobaricInhPa", level=500),
+            _encode_g2_grid(pl_u850, shortName="u", typeOfLevel="isobaricInhPa", level=850),
+        ]
+    )
+    path = tmp_path / "mixed_levels_open_dataset.grib2"
+    path.write_bytes(payload)
+
+    # Matches open_datatree for non-root groups (with and without leading/trailing slashes)
+    with (
+        gribx.open_datatree(path) as dt,
+        xr.open_dataset(path, engine="gribx", group="isobaricInhPa") as ds_xr_pl,
+        xr.open_dataset(path, engine="gribx", group="/surface") as ds_xr_sfc,
+        xr.open_dataset(path, engine="gribx", group="/surface/") as ds_xr_sfc_trail,
+        gribx.open_dataset(path, group="isobaricInhPa") as ds_top_pl,
+        gribx.open_dataset(path, group="/surface") as ds_top_sfc,
+    ):
+        xr.testing.assert_identical(ds_xr_pl, dt["isobaricInhPa"].to_dataset())
+        xr.testing.assert_identical(ds_top_pl, dt["isobaricInhPa"].to_dataset())
+        xr.testing.assert_identical(ds_xr_sfc, dt["surface"].to_dataset())
+        xr.testing.assert_identical(ds_xr_sfc_trail, dt["surface"].to_dataset())
+        xr.testing.assert_identical(ds_top_sfc, dt["surface"].to_dataset())
+        np.testing.assert_allclose(ds_top_sfc["sp"].to_numpy(), sfc_vals.astype(np.float32), atol=1e-2)
+        assert tuple(ds_top_pl["t"].dims) == ("isobaricInhPa", "latitude", "longitude")
+        assert ds_top_pl["t"].shape == (2, 3, 4)
+
+        # Root group ("/" and "") returns root metadata Dataset matching dt.to_dataset()
+        with (
+            xr.open_dataset(path, engine="gribx", group="/") as ds_root_slash,
+            gribx.open_dataset(path, group="") as ds_root_empty,
+        ):
+            assert len(ds_root_slash.data_vars) == 0
+            assert len(ds_root_empty.data_vars) == 0
+            assert ds_root_slash.attrs == dt.attrs
+            assert ds_root_empty.attrs == dt.attrs
+
+    # bytes and BytesIO inputs
+    with (
+        gribx.open_dataset(payload, group="isobaricInhPa") as ds_bytes,
+        gribx.open_dataset(io.BytesIO(payload), group="/surface") as ds_bio,
+    ):
+        assert set(ds_bytes.data_vars) == {"t", "u"}
+        assert set(ds_bio.data_vars) == {"sp"}
+        np.testing.assert_allclose(ds_bio["sp"].to_numpy(), sfc_vals.astype(np.float32), atol=1e-2)
+
+    # Combine group with filter_by_keys, decode options, and chunks
+    with gribx.open_dataset(
+        path,
+        group="isobaricInhPa",
+        filter_by_keys={"shortName": "t"},
+        decode_times=False,
+    ) as ds_filtered:
+        assert set(ds_filtered.data_vars) == {"t"}
+        assert not np.issubdtype(ds_filtered["time"].dtype, np.datetime64)
+
+    with xr.open_dataset(
+        path,
+        engine="gribx",
+        group="isobaricInhPa",
+        drop_variables=["u"],
+        decode_coords=False,
+        mask_and_scale=False,
+    ) as ds_opts:
+        assert "t" in ds_opts.data_vars
+        assert "u" not in ds_opts.data_vars
+
+    pytest.importorskip("dask")
+    with (
+        gribx.open_dataset(path, group="isobaricInhPa", chunks={"isobaricInhPa": 1}) as ds_chunked,
+        xr.open_dataset(
+            path, engine="gribx", group="isobaricInhPa", chunks={"isobaricInhPa": 1}
+        ) as ds_xr_chunked,
+    ):
+        assert ds_chunked["t"].chunks == ((1, 1), (3,), (4,))
+        assert ds_xr_chunked["t"].chunks == ((1, 1), (3,), (4,))
+        np.testing.assert_allclose(
+            ds_chunked["t"].sel(isobaricInhPa=500).compute().to_numpy(), pl_500, atol=1e-2
+        )
+
+    # Missing group raises KeyError listing available groups
+    with pytest.raises(KeyError, match=r"isobaricInhPa") as exc_info:
+        xr.open_dataset(path, engine="gribx", group="nonexistent_group")
+    assert "surface" in str(exc_info.value)
+
+
+def test_open_dataset_group_disambiguates_same_type_of_level_siblings(tmp_path: Path) -> None:
+    from gribx.hypercube import DatasetBuildError
+
+    v1 = np.full((3, 4), 2.0, dtype=np.float64)
+    v2 = np.full((3, 4), 10.0, dtype=np.float64)
+    acc = np.full((3, 4), 0.005, dtype=np.float64)
+
+    payload = b"".join(
+        [
+            _encode_g2_grid(v1, shortName="2t", typeOfLevel="heightAboveGround", level=2),
+            _encode_g2_grid(v2, shortName="10u", typeOfLevel="heightAboveGround", level=10),
+            _encode_g2_grid(
+                v1, shortName="sp", typeOfLevel="surface", level=0, forecastTime=0, stepType="instant"
+            ),
+            _encode_g2_grid(
+                acc, shortName="tp", typeOfLevel="surface", level=0, startStep=0, endStep=6, stepType="accum"
+            ),
+        ]
+    )
+    path = tmp_path / "colliding_groups_open_dataset.grib2"
+    path.write_bytes(payload)
+
+    # Backward compatibility: opening conflicting hypercubes without group or filter_by_keys raises DatasetBuildError
+    mixed_same_var_path = tmp_path / "same_var_mixed_levels.grib2"
+    mixed_same_var_path.write_bytes(
+        b"".join(
+            [
+                _encode_g2_grid(v1, shortName="t", typeOfLevel="surface", level=0),
+                _encode_g2_grid(v2, shortName="t", typeOfLevel="isobaricInhPa", level=500),
+            ]
+        )
+    )
+    with pytest.raises(DatasetBuildError):
+        xr.open_dataset(mixed_same_var_path, engine="gribx")
+    with pytest.raises(DatasetBuildError):
+        gribx.open_dataset(mixed_same_var_path)
+    with pytest.raises(DatasetBuildError):
+        gribx.open_dataset(mixed_same_var_path, group=None)
+    with xr.open_dataset(mixed_same_var_path, engine="gribx", group="isobaricInhPa") as ds_mixed_pl:
+        np.testing.assert_allclose(ds_mixed_pl["t"].to_numpy(), 10.0, atol=1e-2)
+
+    with (
+        xr.open_dataset(path, engine="gribx", group="heightAboveGround_2") as ds_h2,
+        gribx.open_dataset(path, group="/heightAboveGround_10") as ds_h10,
+        xr.open_dataset(path, engine="gribx", group="surface_accum") as ds_acc,
+        gribx.open_dataset(path, group="surface_instant") as ds_inst,
+    ):
+        v2_key = "t2m" if "t2m" in ds_h2 else "2t"
+        u10_key = "u10" if "u10" in ds_h10 else "10u"
+        np.testing.assert_allclose(ds_h2[v2_key].to_numpy(), 2.0, atol=1e-2)
+        np.testing.assert_allclose(ds_h10[u10_key].to_numpy(), 10.0, atol=1e-2)
+        assert "tp" in ds_acc.data_vars
+        assert "sp" in ds_inst.data_vars
+
+
 def test_values_dtype_auto_preserves_float64_for_ieee64_and_high_bpv(tmp_path: Path) -> None:
     # Values requiring >24-bit mantissa precision (distinguishable in float64, rounded in float32)
     base = 101325.0 + np.arange(12, dtype=np.float64).reshape(3, 4) * 1.234567890123e-4

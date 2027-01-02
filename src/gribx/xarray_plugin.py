@@ -974,6 +974,7 @@ class GribxBackendEntrypoint(BackendEntrypoint):
         "drop_variables",
         "use_cftime",
         "decode_timedelta",
+        "group",
         "lock",
         "indexpath",
         "filter_by_keys",
@@ -1067,6 +1068,7 @@ class GribxBackendEntrypoint(BackendEntrypoint):
         drop_variables: Iterable[str] | None = None,
         use_cftime: bool | None = None,
         decode_timedelta: bool | None = None,
+        group: str | None = None,
         lock: Any = None,
         indexpath: str = "",
         filter_by_keys: dict[str, Any] = {},
@@ -1096,6 +1098,53 @@ class GribxBackendEntrypoint(BackendEntrypoint):
         index_url: str | None = None,
         header_probe: bool | None = None,
     ) -> xr.Dataset:
+        if group is not None:
+            bk: dict[str, Any] = {
+                "lock": lock,
+                "indexpath": indexpath,
+                "filter_by_keys": filter_by_keys,
+                "read_keys": read_keys,
+                "ignore_keys": ignore_keys,
+                "encode_cf": encode_cf,
+                "squeeze": squeeze,
+                "time_dims": time_dims,
+                "errors": errors,
+                "grib_errors": grib_errors,
+                "log": log,
+                "extra_coords": extra_coords,
+                "coords_as_attributes": coords_as_attributes,
+                "cache_geo_coords": cache_geo_coords,
+                "cache_index": cache_index,
+                "values_dtype": values_dtype,
+                "fallback": fallback,
+                "prefer_local": prefer_local,
+                "definitions_path": definitions_path,
+                "cf_grid_mapping": cf_grid_mapping,
+                "disambiguate_unknown": disambiguate_unknown,
+                "missing_value_attr": missing_value_attr,
+                "clat": clat,
+                "clon": clon,
+                "coords": coords,
+                "storage_options": storage_options,
+                "index_url": index_url,
+                "header_probe": header_probe,
+            }
+            decode_kwargs: dict[str, Any] = {
+                "mask_and_scale": mask_and_scale,
+                "decode_times": decode_times,
+                "concat_characters": concat_characters,
+                "decode_coords": decode_coords,
+                "drop_variables": drop_variables,
+                "use_cftime": use_cftime,
+                "decode_timedelta": decode_timedelta,
+            }
+            datasets = _open_datasets_from_config(filename_or_obj, bk, decode_kwargs)
+            groups = _build_datatree_groups_dict(datasets, group=group)
+            if group in ("", "/"):
+                for ds in datasets:
+                    ds.close()
+            return groups["/"]
+
         store = GribxDataStore(
             filename_or_obj,
             lock=lock,
@@ -1175,6 +1224,7 @@ class GribxBackendEntrypoint(BackendEntrypoint):
 def open_dataset(
     path: Any,
     *,
+    group: str | None = None,
     filter_by_keys: Mapping[str, Any] | None = None,
     backend_kwargs: Mapping[str, Any] | None = None,
     cf_grid_mapping: bool = False,
@@ -1189,6 +1239,8 @@ def open_dataset(
     # Pass the BackendEntrypoint class directly to bypass xarray's full entry_points() scan.
     kwargs = dict(kwargs)
     kwargs["engine"] = GribxBackendEntrypoint
+    if group is not None:
+        kwargs["group"] = group
     if (
         cf_grid_mapping
         or filter_by_keys is not None
@@ -1550,10 +1602,13 @@ def _open_datasets_from_config(
         for ds in raw_datasets:
             seen_types: set[str] = set()
             for _, da in ds.data_vars.items():
-                type_of_level = da.attrs.get("GRIB_typeOfLevel", "undef")
-                if type_of_level not in seen_types:
-                    seen_types.add(type_of_level)
-                    type_of_level_datasets.setdefault(type_of_level, []).append(ds)
+                if "GRIB_typeOfLevel" in da.attrs:
+                    type_of_level = da.attrs["GRIB_typeOfLevel"]
+                    if type_of_level not in seen_types:
+                        seen_types.add(type_of_level)
+                        type_of_level_datasets.setdefault(type_of_level, []).append(ds)
+            if not seen_types and ds.data_vars:
+                type_of_level_datasets.setdefault("undef", []).append(ds)
 
         merged: list[xr.Dataset] = []
         for type_of_level in sorted(type_of_level_datasets):
@@ -1593,8 +1648,15 @@ def _sanitize_group_token(value: Any) -> str:
     return cleaned.strip("_") or "unknown"
 
 
+def _primary_grib_data_var(ds: xr.Dataset) -> xr.DataArray | None:
+    for da in ds.data_vars.values():
+        if "GRIB_typeOfLevel" in da.attrs:
+            return da
+    return next(iter(ds.data_vars.values()), None)
+
+
 def _dataset_group_token(ds: xr.Dataset, key: str, base_type: str) -> str | None:
-    first_da = next(iter(ds.data_vars.values()), None)
+    first_da = _primary_grib_data_var(ds)
     if key == "level":
         if base_type in ds.coords and ds.coords[base_type].ndim == 0:
             val = ds.coords[base_type].to_numpy().item()
@@ -1625,7 +1687,7 @@ def _build_datatree_groups_dict(
     groups: dict[str, xr.Dataset] = {"/": xr.Dataset(attrs=shared_attrs)}
     by_base: dict[str, list[xr.Dataset]] = {}
     for ds in datasets:
-        first_da = next(iter(ds.data_vars.values()), None)
+        first_da = _primary_grib_data_var(ds)
         raw_base = first_da.attrs.get("GRIB_typeOfLevel", "unknown") if first_da is not None else "unknown"
         base = _sanitize_group_token(raw_base)
         by_base.setdefault(base, []).append(ds)
