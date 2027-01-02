@@ -698,3 +698,84 @@ def test_dlpack_bfloat16_bit_exact_and_abi() -> None:
     del batch_bf
     gc.collect()
     assert gribx.dlpack_live_buffer_count() == baseline
+
+
+def test_dlpack_buffer_protocol_rejects_f_contiguous_on_2d_c_tensor() -> None:
+    class _PyBuffer(ctypes.Structure):
+        _fields_ = [
+            ("buf", ctypes.c_void_p),
+            ("obj", ctypes.py_object),
+            ("len", ctypes.c_ssize_t),
+            ("itemsize", ctypes.c_ssize_t),
+            ("readonly", ctypes.c_int),
+            ("ndim", ctypes.c_int),
+            ("format", ctypes.c_char_p),
+            ("shape", ctypes.POINTER(ctypes.c_ssize_t)),
+            ("strides", ctypes.POINTER(ctypes.c_ssize_t)),
+            ("suboffsets", ctypes.POINTER(ctypes.c_ssize_t)),
+            ("internal", ctypes.c_void_p),
+        ]
+
+    pybuf_nd = 0x0008
+    pybuf_strides = 0x0010 | pybuf_nd
+    pybuf_c_contiguous = 0x0020 | pybuf_strides
+    pybuf_f_contiguous = 0x0040 | pybuf_strides
+    pybuf_any_contiguous = 0x0080 | pybuf_strides
+
+    get_buffer = ctypes.pythonapi.PyObject_GetBuffer
+    get_buffer.argtypes = [ctypes.py_object, ctypes.POINTER(_PyBuffer), ctypes.c_int]
+    get_buffer.restype = ctypes.c_int
+    release_buffer = ctypes.pythonapi.PyBuffer_Release
+    release_buffer.argtypes = [ctypes.POINTER(_PyBuffer)]
+    release_buffer.restype = None
+
+    def _encode_ll(ni: int, nj: int) -> bytes:
+        return gribx.encode_grib2_message(
+            np.arange(ni * nj, dtype=np.float64),
+            {
+                "gridType": "regular_ll",
+                "Ni": ni,
+                "Nj": nj,
+                "latitudeOfFirstGridPointInDegrees": 0.0,
+                "latitudeOfLastGridPointInDegrees": float(nj - 1),
+                "longitudeOfFirstGridPointInDegrees": 0.0,
+                "longitudeOfLastGridPointInDegrees": float(ni - 1),
+                "iDirectionIncrementInDegrees": 1.0,
+                "jDirectionIncrementInDegrees": 1.0,
+                "shortName": "t",
+                "typeOfLevel": "surface",
+                "level": 0,
+            },
+        )
+
+    baseline = gribx.dlpack_live_buffer_count()
+    raw_2d = _encode_ll(4, 3)
+    buf_2d = gribx.decode_dlpack(raw_2d, 0, dtype="float32", reshape=True)
+
+    # 2D (3, 4) C-contiguous tensor must reject PyBUF_F_CONTIGUOUS with BufferError
+    view_f = _PyBuffer()
+    with pytest.raises(BufferError):
+        get_buffer(buf_2d, ctypes.byref(view_f), pybuf_f_contiguous)
+
+    # C-contiguous and ANY-contiguous requests continue to succeed
+    for ok_flag in (pybuf_c_contiguous, pybuf_any_contiguous):
+        view_ok = _PyBuffer()
+        assert get_buffer(buf_2d, ctypes.byref(view_ok), ok_flag) == 0
+        try:
+            assert view_ok.ndim == 2
+            assert (view_ok.shape[0], view_ok.shape[1]) == (3, 4)
+        finally:
+            release_buffer(ctypes.byref(view_ok))
+
+    # 1D and single-non-unit-axis tensors are both C- and F-contiguous
+    buf_1d = gribx.decode_dlpack(raw_2d, 0, dtype="float32", reshape=False)
+    buf_1n = gribx.decode_dlpack(_encode_ll(4, 1), 0, dtype="float32", reshape=True)
+    buf_n1 = gribx.decode_dlpack(_encode_ll(1, 3), 0, dtype="float32", reshape=True)
+    for contig_buf in (buf_1d, buf_1n, buf_n1):
+        view_contig = _PyBuffer()
+        assert get_buffer(contig_buf, ctypes.byref(view_contig), pybuf_f_contiguous) == 0
+        release_buffer(ctypes.byref(view_contig))
+
+    del buf_2d, buf_1d, buf_1n, buf_n1
+    gc.collect()
+    assert gribx.dlpack_live_buffer_count() == baseline

@@ -1174,3 +1174,53 @@ def test_pathless_plan_io_budget_skips_cwd_probe_and_preserves_explicit_path(
     assert live_best_ms < 250.0, (
         f"200 pathless live plan_io_budget calls took {live_best_ms:.2f} ms (limit < 250 ms)"
     )
+
+
+def test_plan_dataset_chunks_does_not_double_divide_per_worker_budget() -> None:
+    import gribx
+    from gribx import planner
+
+    dims = ("time", "latitude", "longitude")
+    shape = (1000, 100, 100)
+
+    # Synthetic IoBudgetPlan-shaped dict with per-worker budget_bytes=2_000_000:
+    # must NOT divide by num_workers=4 again (2_000_000 // 20_000 = 100, not 25).
+    c_no_workers = gribx.plan_dataset_chunks(
+        dims, shape, geo_ndim=2, itemsize=2, budget={"budget_bytes": 2_000_000}
+    )
+    c_with_workers = gribx.plan_dataset_chunks(
+        dims, shape, geo_ndim=2, itemsize=2, budget={"budget_bytes": 2_000_000}, num_workers=4
+    )
+    assert c_no_workers == c_with_workers
+    assert c_with_workers["time"] == 100
+
+    # Real plan_io_budget with num_workers=4 and explicit_max_mem_bytes=400_000_000:
+    # per_worker_budget_bytes == budget_bytes == 100_000_000; passing num_workers=4 matches num_workers=None.
+    mem_override = {
+        "total_bytes": 16 * 1024**3,
+        "available_bytes": 8 * 1024**3,
+        "process_rss_bytes": 0,
+        "logical_cpus": 8,
+        "allocation_cpus": 8,
+        "physical_cpus": 4,
+        "numa_nodes": 1,
+    }
+    plan = gribx.plan_io_budget(
+        num_workers=4,
+        explicit_max_mem_bytes=400_000_000,
+        mem_info_override=mem_override,
+        ultra_low_ram_ceiling_bytes=0,
+    )
+    assert plan["per_worker_budget_bytes"] == 100_000_000
+    assert plan["budget_bytes"] == 100_000_000
+
+    b_none, _ = planner._resolve_per_worker_chunk_budget(1000, 10_000, 2, num_workers=None, budget=plan)
+    b_four, _ = planner._resolve_per_worker_chunk_budget(1000, 10_000, 2, num_workers=4, budget=plan)
+    assert b_none == b_four
+    assert gribx.plan_dataset_chunks(dims, shape, geo_ndim=2, itemsize=2, budget=plan, num_workers=4) == (
+        gribx.plan_dataset_chunks(dims, shape, geo_ndim=2, itemsize=2, budget=plan)
+    )
+
+    # Explicit worker-count change (num_workers=8 != plan["num_workers"]=4) scales total 400MB -> 50MB
+    b_eight, _ = planner._resolve_per_worker_chunk_budget(1000, 10_000, 2, num_workers=8, budget=plan)
+    assert b_eight == min(50_000_000, int(plan["wavefront_bytes"]))

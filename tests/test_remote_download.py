@@ -3520,3 +3520,183 @@ def test_redirect_https_to_http_downgrade_and_s3_regional_preserves_auth(
             assert recorded[1][3]["x-amz-security-token"] == "TOK_TEST"
         finally:
             s3_client.close()
+
+
+def test_http_keepalive_userinfo_url_and_fixed_stride_probe_eof(monkeypatch: pytest.MonkeyPatch) -> None:
+    msg = _encode_msg(step=0)
+
+    class _UserinfoHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/redirect":
+                self.send_response(302)
+                self.send_header("Location", "https://cross.invalid/target")
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(msg)))
+            self.send_header("Host-Seen", self.headers.get("Host", ""))
+            self.end_headers()
+            self.wfile.write(msg)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            _ = (format, args)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _UserinfoHandler)
+    srv_thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    srv_thread.start()
+    try:
+        port = srv.server_address[1]
+        client = gribx_remote._HttpKeepAliveClient(timeout=5.0, allow_env_proxy=False)
+        try:
+            body, status, hdrs = client.fetch_with_meta(
+                f"http://alice:secret@127.0.0.1:{port}/a.grib2",
+                None,
+                max_retries=0,
+            )
+            assert status == 200
+            assert body == msg
+            assert hdrs.get("host-seen") == f"127.0.0.1:{port}"
+        finally:
+            client.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        srv_thread.join(timeout=5.0)
+
+    # Userinfo redirect strips sensitive headers cross-origin without InvalidURL
+    recorded_hosts: list[tuple[str, dict[str, str]]] = []
+
+    class _RedirectConn:
+        def __init__(self, host: str, timeout: float = 5.0) -> None:
+            assert "@" not in host
+            self.host = host
+            self.timeout = timeout
+            self._path = "/"
+
+        def request(self, _m: str, path: str, headers: dict[str, str] | None = None) -> None:
+            self._path = path
+            recorded_hosts.append((self.host, {k.lower(): v for k, v in (headers or {}).items()}))
+
+        def getresponse(self) -> Any:
+            class _R:
+                def __init__(self, st: int, hdrs: dict[str, str], b: bytes) -> None:
+                    self.status = st
+                    self.reason = "OK"
+                    self.headers = hdrs
+                    self._b = b
+                    self.will_close = True
+
+                def getheaders(self) -> list[tuple[str, str]]:
+                    return list(self.headers.items())
+
+                def read(self) -> bytes:
+                    return self._b
+
+            if self.host == "origin.example":
+                return _R(302, {"Location": "https://other.example/next"}, b"")
+            return _R(200, {"Content-Length": "2"}, b"OK")
+
+        def close(self) -> None:
+            return
+
+    monkeypatch.setattr(http.client, "HTTPSConnection", _RedirectConn)
+    auth_client = gribx_remote._HttpKeepAliveClient(
+        timeout=5.0,
+        allow_env_proxy=False,
+        header_provider=lambda _m, _u, _h: {"Authorization": "Bearer secret"},
+    )
+    try:
+        out_b, out_s, _ = auth_client.fetch_with_meta(
+            "https://bob:pw@origin.example/start", None, max_retries=0
+        )
+        assert out_s == 200 and out_b == b"OK"
+        assert recorded_hosts[0][0] == "origin.example"
+        assert "authorization" in recorded_hosts[0][1]
+        assert recorded_hosts[1][0] == "other.example"
+        assert "authorization" not in recorded_hosts[1][1]
+    finally:
+        auth_client.close()
+
+    # Fixed-stride n_slots <= max_probe_messages raises ValueError (sync & async) on EOF or oversized msg
+    stride = len(msg) + 64
+    padded0 = msg + (b"\x00" * 64)
+    truncated_blob = padded0 + (b"\x00" * len(msg)) + (b"\x00" * 64)
+
+    def _sync_trunc_fetch(rng: tuple[int, int]) -> bytes:
+        s, e = rng
+        return truncated_blob[s : e + 1]
+
+    async def _async_trunc_fetch(rng: tuple[int, int]) -> bytes:
+        return _sync_trunc_fetch(rng)
+
+    with pytest.raises(ValueError, match="unexpected EOF probing slot 1"):
+        gribx_remote._probe_remote_index_sync_impl(
+            "https://example.invalid/trunc.grib2",
+            stride_bytes=stride,
+            probe_bytes=max(256, len(msg)),
+            max_probe_messages=8,
+            fetch_obj_range=_sync_trunc_fetch,
+            get_total_bytes=lambda: len(truncated_blob),
+            prefer_local=False,
+            defs_list=None,
+        )
+
+    with pytest.raises(ValueError, match="unexpected EOF probing slot 1"):
+        asyncio.run(
+            gribx_remote._probe_remote_index_async_impl(
+                "https://example.invalid/trunc.grib2",
+                stride_bytes=stride,
+                probe_bytes=max(256, len(msg)),
+                max_probe_messages=8,
+                fetch_obj_range=_async_trunc_fetch,
+                get_total_bytes=lambda: len(truncated_blob),
+                prefer_local=False,
+                defs_list=None,
+            )
+        )
+
+    # Slot 1 longer than stride_bytes raises ValueError in both sync and async (when n_slots <= max_probe_messages)
+    big_msg = _encode_msg(ni=32, nj=32, step=6)
+    assert len(big_msg) > stride
+    oversized_blob = padded0 + big_msg
+    # Make slot 1 start at offset=stride inside a mock file whose total length is 2 * stride
+    # (simulating remote header/size where slot 1's GRIB TotalLength exceeds fixed_stride)
+    fake_slot1_hdr = bytearray(big_msg)
+    total_len = 2 * stride
+
+    def _sync_oversized_fetch(rng: tuple[int, int]) -> bytes:
+        s, e = rng
+        if s >= stride:
+            rel_s = s - stride
+            rel_e = e - stride
+            return bytes(fake_slot1_hdr[rel_s : rel_e + 1])
+        return oversized_blob[s : e + 1]
+
+    async def _async_oversized_fetch(rng: tuple[int, int]) -> bytes:
+        return _sync_oversized_fetch(rng)
+
+    with pytest.raises(ValueError, match="exceeds stride_bytes"):
+        gribx_remote._probe_remote_index_sync_impl(
+            "https://example.invalid/oversized.grib2",
+            stride_bytes=stride,
+            probe_bytes=max(256, len(big_msg)),
+            max_probe_messages=8,
+            fetch_obj_range=_sync_oversized_fetch,
+            get_total_bytes=lambda: total_len,
+            prefer_local=False,
+            defs_list=None,
+        )
+
+    with pytest.raises(ValueError, match="exceeds stride_bytes"):
+        asyncio.run(
+            gribx_remote._probe_remote_index_async_impl(
+                "https://example.invalid/oversized.grib2",
+                stride_bytes=stride,
+                probe_bytes=max(256, len(big_msg)),
+                max_probe_messages=8,
+                fetch_obj_range=_async_oversized_fetch,
+                get_total_bytes=lambda: total_len,
+                prefer_local=False,
+                defs_list=None,
+            )
+        )

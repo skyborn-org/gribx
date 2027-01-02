@@ -705,3 +705,46 @@ with ThreadPoolExecutor(max_workers=4) as ex:
     assert len(thr_done) == 4
     for p in thr_outs:
         assert len(gribx.GribIndex.open(str(p))) == 4
+
+
+def test_jump_info_sidecar_atomic_temp_creation_cleanup_and_concurrency(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from gribx.writer import _write_jump_info_sidecar
+
+    ds = _make_sample_dataset()
+    src = tmp_path / "sidecar_src.grib2"
+    gribx.to_grib(ds, src, packing="grid_simple", bits_per_value=16)
+    ji_list = gribx.GribIndex.open(str(src)).build_jump_infos()
+
+    # 1. Creates missing parent directory and cleans up unique temp files
+    nested_dir = tmp_path / "nested" / "sub"
+    sidecar = nested_dir / "jumps.json"
+    _write_jump_info_sidecar(sidecar, ji_list)
+    assert sidecar.exists()
+    assert not [p for p in nested_dir.iterdir() if ".tmp." in p.name]
+
+    # 2. Failed write preserves existing sidecar and leaves zero orphan .tmp files
+    sentinel = '{"sentinel": true}'
+    sidecar.write_text(sentinel, encoding="utf-8")
+    monkeypatch.setattr(
+        gribx.JumpInfo,
+        "sidecar_to_json",
+        staticmethod(lambda _infos: (_ for _ in ()).throw(RuntimeError("serialize boom"))),
+    )
+    with pytest.raises(RuntimeError, match="serialize boom"):
+        _write_jump_info_sidecar(sidecar, ji_list)
+    assert sidecar.read_text(encoding="utf-8") == sentinel
+    assert not [p for p in nested_dir.iterdir() if ".tmp." in p.name]
+
+    # 3. Concurrent writes to the same sidecar path succeed without mkstemp collision
+    monkeypatch.undo()
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        futs = [ex.submit(_write_jump_info_sidecar, sidecar, ji_list) for _ in range(16)]
+        for f in futs:
+            f.result()
+    assert not [p for p in nested_dir.iterdir() if ".tmp." in p.name]
+    assert gribx.JumpInfo.sidecar_from_json(sidecar.read_text(encoding="utf-8"))

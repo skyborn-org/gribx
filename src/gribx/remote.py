@@ -658,6 +658,14 @@ def _extract_http_error_info(exc: BaseException) -> tuple[int | None, dict[str, 
     return (int(status) if status is not None else None), hdrs
 
 
+def _host_port_from_split(parsed: urllib.parse.SplitResult) -> str:
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    port = parsed.port
+    return f"{host}:{port}" if port is not None else host
+
+
 class _HttpKeepAliveClient:
     """Lightweight persistent HTTP/HTTPS connection pool for direct zero-proxy Range pulls."""
 
@@ -691,24 +699,25 @@ class _HttpKeepAliveClient:
 
     def _apply_cached_redirect(self, url: str) -> str:
         parsed = urllib.parse.urlsplit(url)
+        host_port = _host_port_from_split(parsed)
         if self._redirect_lock is not None:
             with self._redirect_lock:
-                new_netloc = self._redirect_hosts.get(parsed.netloc)
+                new_netloc = self._redirect_hosts.get(host_port)
         else:
-            new_netloc = self._redirect_hosts.get(parsed.netloc)
+            new_netloc = self._redirect_hosts.get(host_port)
         if new_netloc:
             return urllib.parse.urlunsplit(("https", new_netloc, parsed.path, parsed.query, ""))
         return url
 
     def _remember_redirect(self, orig_url: str, rewritten_url: str) -> None:
-        orig_netloc = urllib.parse.urlsplit(orig_url).netloc
-        new_netloc = urllib.parse.urlsplit(rewritten_url).netloc
-        if orig_netloc and new_netloc:
+        orig_host_port = _host_port_from_split(urllib.parse.urlsplit(orig_url))
+        new_host_port = _host_port_from_split(urllib.parse.urlsplit(rewritten_url))
+        if orig_host_port and new_host_port:
             if self._redirect_lock is not None:
                 with self._redirect_lock:
-                    self._redirect_hosts[orig_netloc] = new_netloc
+                    self._redirect_hosts[orig_host_port] = new_host_port
             else:
-                self._redirect_hosts[orig_netloc] = new_netloc
+                self._redirect_hosts[orig_host_port] = new_host_port
 
     def fetch(
         self,
@@ -762,7 +771,8 @@ class _HttpKeepAliveClient:
                     headers.update({str(k): str(v) for k, v in signed.items()})
                 if auth_suppressed:
                     _strip_headers(headers, _SENSITIVE_REDIRECT_HEADERS)
-                key = (scheme, parsed.netloc)
+                host_port = _host_port_from_split(parsed)
+                key = (scheme, host_port)
                 for sock_try in range(2):
                     with self._conns_lock:
                         if self._closed:
@@ -775,7 +785,7 @@ class _HttpKeepAliveClient:
                                 if scheme == "https"
                                 else http.client.HTTPConnection
                             )
-                            conn = cls(parsed.netloc, timeout=self.timeout)
+                            conn = cls(host_port, timeout=self.timeout)
                             self._conns[key] = conn
                     try:
                         conn.request(method, path, headers=headers)
@@ -3688,6 +3698,29 @@ def _validate_probe_args(
     return stride_bytes, p_bytes, m_msgs
 
 
+def _validate_fixed_stride_slot_entry(
+    ent: dict[str, Any] | None,
+    s_idx: int,
+    fixed_stride: int,
+) -> dict[str, Any]:
+    if ent is None:
+        raise ValueError(f"unexpected EOF probing slot {s_idx}")
+    if int(ent["length"]) > fixed_stride:
+        raise ValueError(f"slot {s_idx} length ({ent['length']}) exceeds stride_bytes ({fixed_stride})")
+    return ent
+
+
+def _collect_fixed_stride_slots(
+    entry0: dict[str, Any],
+    rest: Sequence[tuple[dict[str, Any] | None, bytes]],
+    fixed_stride: int,
+) -> list[dict[str, Any]]:
+    entries = [entry0]
+    for s_idx, (ent, _) in enumerate(rest, start=1):
+        entries.append(_validate_fixed_stride_slot_entry(ent, s_idx, fixed_stride))
+    return entries
+
+
 def _probe_remote_index_sync_impl(
     url: str,
     *,
@@ -3834,21 +3867,16 @@ def _probe_remote_index_sync_impl(
 
             if n_slots <= max_probe_messages:
                 rest = run_batch(probe_slot, list(range(1, n_slots)))
-                entries = [entry0]
-                for ent, _ in rest:
-                    assert ent is not None
-                    entries.append(ent)
-                return entries, total_bytes
+                return _collect_fixed_stride_slots(entry0, rest, fs), total_bytes
 
             def get_slot(s_idx: int) -> dict[str, Any]:
                 cached = probed_by_slot.get(s_idx)
                 if cached is not None:
                     return cached
                 ent, _ = probe_slot(s_idx)
-                if ent is None:
-                    raise ValueError(f"unexpected EOF probing slot {s_idx}")
-                probed_by_slot[s_idx] = ent
-                return ent
+                valid = _validate_fixed_stride_slot_entry(ent, s_idx, fs)
+                probed_by_slot[s_idx] = valid
+                return valid
 
             def ensure_slots(indices: Sequence[int]) -> None:
                 missing = [idx for idx in dict.fromkeys(indices) if idx not in probed_by_slot]
@@ -3856,9 +3884,7 @@ def _probe_remote_index_sync_impl(
                     return
                 res = run_batch(probe_slot, missing)
                 for idx, (ent, _) in zip(missing, res):
-                    if ent is None:
-                        raise ValueError(f"unexpected EOF probing slot {idx}")
-                    probed_by_slot[idx] = ent
+                    probed_by_slot[idx] = _validate_fixed_stride_slot_entry(ent, idx, fs)
 
             t0 = _regular_time_key(entry0)
             lo = 0
@@ -4180,18 +4206,16 @@ async def _probe_remote_index_async_impl(
             rest = await asyncio.gather(
                 *(probe_at(s_idx * fixed_stride, s_idx) for s_idx in range(1, n_slots))
             )
-            entries = [entry0] + [ent for ent, _ in rest if ent is not None]
-            return entries, total_bytes
+            return _collect_fixed_stride_slots(entry0, rest, fixed_stride), total_bytes
 
         async def get_slot(s_idx: int) -> dict[str, Any]:
             cached = probed_by_slot.get(s_idx)
             if cached is not None:
                 return cached
             ent, _ = await probe_at(s_idx * fixed_stride, s_idx)
-            if ent is None:
-                raise ValueError(f"unexpected EOF probing slot {s_idx}")
-            probed_by_slot[s_idx] = ent
-            return ent
+            valid = _validate_fixed_stride_slot_entry(ent, s_idx, fixed_stride)
+            probed_by_slot[s_idx] = valid
+            return valid
 
         async def ensure_slots(indices: Sequence[int]) -> None:
             missing = [idx for idx in dict.fromkeys(indices) if idx not in probed_by_slot]
@@ -4199,9 +4223,7 @@ async def _probe_remote_index_async_impl(
                 return
             res = await asyncio.gather(*(probe_at(idx * fixed_stride, idx) for idx in missing))
             for idx, (ent, _) in zip(missing, res):
-                if ent is None:
-                    raise ValueError(f"unexpected EOF probing slot {idx}")
-                probed_by_slot[idx] = ent
+                probed_by_slot[idx] = _validate_fixed_stride_slot_entry(ent, idx, fixed_stride)
 
         t0 = _regular_time_key(entry0)
         lo = 0
