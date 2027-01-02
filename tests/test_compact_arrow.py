@@ -1312,3 +1312,98 @@ def test_arrow_stream_parallel_multicore_speedup_regression() -> None:
         f"decode_arrow_stream did not speed up across cores: "
         f"parallel={full_parallel_ms:.2f}ms vs serial={full_serial_ms:.2f}ms"
     )
+
+
+def _make_zero_point_grib2_message() -> bytes:
+    """Build a valid 0-point GRIB2 message from a 1-point regular_ll message."""
+    base = bytearray(
+        gribx.encode_grib2_message(
+            np.array([273.15], dtype=np.float32),
+            {
+                "gridType": "regular_ll",
+                "Ni": 1,
+                "Nj": 1,
+                "latitudeOfFirstGridPointInDegrees": 0.0,
+                "latitudeOfLastGridPointInDegrees": 0.0,
+                "longitudeOfFirstGridPointInDegrees": 0.0,
+                "longitudeOfLastGridPointInDegrees": 0.0,
+                "iDirectionIncrementInDegrees": 0.0,
+                "jDirectionIncrementInDegrees": 0.0,
+                "shortName": "t",
+                "typeOfLevel": "surface",
+                "level": 0,
+            },
+            packing="ieee",
+            precision=1,
+        )
+    )
+    pos = 16
+    end = len(base) - 4
+    while pos < end:
+        sec_len = int.from_bytes(base[pos : pos + 4], "big")
+        sec_num = base[pos + 4]
+        if sec_num == 3:
+            base[pos + 6 : pos + 10] = (0).to_bytes(4, "big")
+            base[pos + 30 : pos + 34] = (0).to_bytes(4, "big")
+            base[pos + 34 : pos + 38] = (0).to_bytes(4, "big")
+        elif sec_num == 5:
+            base[pos + 5 : pos + 9] = (0).to_bytes(4, "big")
+        pos += sec_len
+    return bytes(base)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+@pytest.mark.parametrize("n_msgs", [1, 2])
+def test_arrow_stream_zero_point_message_empty_buffers_are_aligned(dtype: str, n_msgs: int) -> None:
+    baseline = gribx.arrow_live_stream_count()
+    zero_msg = _make_zero_point_grib2_message()
+    idx = GribIndex.from_bytes(zero_msg * n_msgs)
+
+    stream = idx.decode_arrow_stream(
+        dtype=dtype,
+        include_coords=True,
+        metadata_keys=["shortName", "level", "step"],
+        batch_size=n_msgs,
+    )
+    cap = stream.__arrow_c_stream__()
+    cs = CArrowArrayStream.from_address(_PyCapsule_GetPointer(cap, b"arrow_array_stream"))
+    expected_alignments = [
+        8,  # message_index: i64
+        8,  # point_index: i64
+        8,  # latitude: f64
+        8,  # longitude: f64
+        4,  # shortName: utf8 (i32 offsets)
+        8,  # level: i64
+        8,  # step: i64
+        4 if dtype == "float32" else 8,  # value: f32 or f64
+    ]
+    try:
+        c_arr = CArrowArray()
+        assert cs.get_next(ctypes.byref(cs), ctypes.byref(c_arr)) == 0
+        assert bool(c_arr.release)
+        try:
+            assert c_arr.length == 0
+            assert c_arr.n_children == len(expected_alignments)
+            for col_i, align in enumerate(expected_alignments):
+                child = c_arr.children[col_i].contents
+                assert child.length == 0
+                for buf_idx in range(1, child.n_buffers):
+                    ptr_val = child.buffers[buf_idx]
+                    assert ptr_val is not None and ptr_val != 0
+                    if buf_idx == 1:
+                        assert (ptr_val % align) == 0, (
+                            f"col {col_i} buffer {buf_idx} ptr=0x{ptr_val:x} not {align}-byte aligned"
+                        )
+        finally:
+            c_arr.release(ctypes.byref(c_arr))
+
+        if pa is not None:
+            pa_table = pa.RecordBatchReader.from_stream(stream).read_all()
+            assert pa_table.num_rows == 0
+            del pa_table
+    finally:
+        cs.release(ctypes.byref(cs))
+        del cap, stream
+
+    gc.collect()
+    assert gribx.arrow_live_stream_count() == baseline
