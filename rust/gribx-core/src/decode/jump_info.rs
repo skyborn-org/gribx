@@ -2097,17 +2097,7 @@ fn jump_decode_grib2_from_source<S: ByteRangeSource + ?Sized>(
 
     let n_points_hint = u32_be(&sec3_bytes[6..10]) as usize;
     let grid = parse_grib2_grid(&sec3_bytes, n_points_hint);
-    let sec4_avail = (msg_offset + msg_bytes)
-        .saturating_sub(4)
-        .saturating_sub(cursor);
-    let n_points = if (s4_hdr[3] & 0xf0) == 0x10 && sec4_avail >= 24 {
-        let mut sec4_prefix = [0u8; 18];
-        sec4_prefix[..14].copy_from_slice(&s4_hdr);
-        counter.read_exact_at(cursor + 14, &mut sec4_prefix[14..18])?;
-        crate::decode::grib1_matrix_value_count(&sec4_prefix, grid.number_of_points)
-    } else {
-        grid.number_of_points
-    };
+    let n_points = grid.number_of_points;
     let total_req = validate_ranges(ranges, n_points, out.len())?;
     if total_req == 0 {
         return Ok(JumpStats {
