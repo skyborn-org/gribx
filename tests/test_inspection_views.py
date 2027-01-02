@@ -227,3 +227,179 @@ def test_plain_text_table_headers_and_column_alignment(tmp_path: Path) -> None:
         assert len(colon_positions) == 1
     finally:
         cat.close()
+
+
+def test_field_repr_html_metadata_only_and_escaping(tmp_path: Path, monkeypatch: object) -> None:
+    grib_path = tmp_path / "single_field.grib2"
+    _write_sample_grib2(grib_path, count=1)
+
+    fl = gribx.open_fieldlist(str(grib_path))
+    field = fl[0]
+
+    def _fail_decode(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("Field inspection must not decode Section 7 payloads")
+
+    monkeypatch.setattr(gribx.Field, "to_numpy", _fail_decode)  # type: ignore[attr-defined]
+
+    text = repr(field)
+    assert text.startswith("Field(shortName='t'")
+
+    html_out = field._repr_html_()
+    assert "gx-card" in html_out
+    assert "gribx.Field" in html_out
+    assert "GRIB2" in html_out
+    assert "(3, 4)" in html_out
+    assert "isobaricInhPa" in html_out
+    assert "500" in html_out
+
+    # Verify HTML escaping on dynamic metadata
+    field._meta_cache = {**field._raw_meta(), "shortName": "<img src=x onerror=1>", "name": "<b>Temp</b>"}
+    xss_html = field._repr_html_()
+    assert "<img src=x" not in xss_html
+    assert "<b>Temp</b>" not in xss_html
+    assert "&lt;img src=x onerror=1&gt;" in xss_html
+    assert "&lt;b&gt;Temp&lt;/b&gt;" in xss_html
+
+
+def test_remote_grib_index_repr_html_closed_and_zero_io() -> None:
+    from gribx.remote import RemoteGribIndex
+
+    class _NoIoSource:
+        def read_range(self, offset: int, length: int) -> bytes:
+            raise AssertionError("RemoteGribIndex inspection must not perform network I/O")
+
+        def read_ranges(self, ranges: list[tuple[int, int]]) -> list[bytes]:
+            raise AssertionError("RemoteGribIndex inspection must not perform network I/O")
+
+        def close(self) -> None:
+            pass
+
+    entries = [(i * 100, 100, 0) for i in range(15)]
+    metas = [
+        {
+            "shortName": "<t>" if i == 0 else "u",
+            "typeOfLevel": "isobaricInhPa",
+            "level": 500 + i * 10,
+            "dataDate": 20250101,
+            "endStep": i * 6,
+            "edition": 2,
+        }
+        for i in range(15)
+    ]
+    ridx = RemoteGribIndex(
+        _NoIoSource(),  # type: ignore[arg-type]
+        entries,
+        metas,
+        url="https://example.test/data_<script>x</script>.grib2?token=secret",
+    )
+    text = repr(ridx)
+    html_out = ridx._repr_html_()
+    assert "gribx.RemoteGribIndex" in text
+    assert "15 messages" in text
+    assert "GRIB2" in text
+    assert "... (3 more)" in text
+    assert "gx-card" in html_out
+    assert "<script>" not in html_out
+    assert "&lt;script&gt;x&lt;/script&gt;" in html_out
+    assert "&lt;t&gt;" in html_out
+    assert "... (3 more)" in html_out
+
+    # Lazy (uncached) metadata mode performs zero I/O
+    lazy_idx = RemoteGribIndex(_NoIoSource(), entries[:2], None, url="https://example.test/lazy.grib2")  # type: ignore[arg-type]
+    assert "lazy (not cached)" in repr(lazy_idx)
+    assert "lazy metadata" in lazy_idx._repr_html_()
+
+    # Empty remote index
+    empty_idx = RemoteGribIndex(_NoIoSource(), [], [], url="https://example.test/empty.grib2")  # type: ignore[arg-type]
+    assert "0 messages" in repr(empty_idx)
+    assert "(empty RemoteGribIndex)" in empty_idx._repr_html_()
+
+    # Closed remote index renders CLOSED badge without stale metadata
+    ridx.close()
+    closed_text = repr(ridx)
+    closed_html = ridx._repr_html_()
+    assert "CLOSED" in closed_text
+    assert "15 messages" not in closed_text
+    assert "CLOSED" in closed_html
+    assert "gx-badge-closed" in closed_html
+
+
+def test_grib_manifest_store_repr_html_closed_and_zero_io() -> None:
+    import json
+
+    from gribx.remote import GribManifestStore
+
+    def _no_io_fetcher(*_args: object, **_kwargs: object) -> bytes:
+        raise AssertionError("GribManifestStore inspection must not perform network I/O")
+
+    arrays: dict[str, dict[str, object]] = {}
+    v2_meta: dict[str, dict[str, object]] = {}
+    v2_attrs: dict[str, dict[str, object]] = {}
+    manifest: dict[str, dict[str, dict[str, object]]] = {}
+    for i in range(14):
+        name = "temp<xss>" if i == 0 else f"var_{i}"
+        arrays[name] = {
+            "zarr_format": 3,
+            "node_type": "array",
+            "shape": [2, 3, 4],
+            "data_type": "float32",
+            "chunk_grid": {"name": "regular", "configuration": {"chunk_shape": [1, 3, 4]}},
+            "codecs": [],
+            "dimension_names": ["step", "lat", "lon"],
+            "attributes": {},
+        }
+        v2_meta[name] = {"zarr_format": 2, "shape": [2, 3, 4], "chunks": [1, 3, 4], "dtype": "<f4"}
+        v2_attrs[name] = {}
+        manifest[name] = {"0.0.0": {"path": "a.grib2", "offset": 0, "length": 100}}
+
+    store = GribManifestStore(
+        arrays=arrays,
+        array_v2_meta=v2_meta,
+        array_v2_attrs=v2_attrs,
+        manifest=manifest,
+        missing_chunks={"temp<xss>": ["1.0.0"]},
+        codec_descriptors={},
+        inline_chunks={},
+        virtual_references_json=json.dumps({"version": 1, "refs": {}}),
+        dtype="float32",
+        zarr_format=3,
+        fetcher=_no_io_fetcher,
+    )
+    text = repr(store)
+    html_out = store._repr_html_()
+    assert "gribx.GribManifestStore" in text
+    assert "zarr v3" in text
+    assert "float32" in text
+    assert "manifest_chunks" in text
+    assert "missing_chunks" in text
+    assert "... (2 more)" in text
+    assert "gx-card" in html_out
+    assert "<xss>" not in html_out
+    assert "temp&lt;xss&gt;" in html_out
+    assert "1 missing" in html_out
+    assert "... (2 more)" in html_out
+
+    # Empty store
+    empty_store = GribManifestStore(
+        arrays={},
+        array_v2_meta={},
+        array_v2_attrs={},
+        manifest={},
+        missing_chunks={},
+        codec_descriptors={},
+        inline_chunks={},
+        virtual_references_json=json.dumps({"version": 1, "refs": {}}),
+        dtype="float64",
+        zarr_format=2,
+        fetcher=_no_io_fetcher,
+    )
+    assert "0 arrays" in repr(empty_store)
+    assert "(empty GribManifestStore)" in empty_store._repr_html_()
+
+    # Closed store
+    store.close()
+    closed_text = repr(store)
+    closed_html = store._repr_html_()
+    assert "CLOSED" in closed_text
+    assert "CLOSED" in closed_html
+    assert "gx-badge-closed" in closed_html

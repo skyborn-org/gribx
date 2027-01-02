@@ -6084,6 +6084,90 @@ class GribManifestStore(MutableMapping[str, bytes]):
     def __len__(self) -> int:
         return len(self._iter_all_keys())
 
+    def _repr_summary(
+        self,
+    ) -> tuple[
+        list[tuple[str, bool]],
+        list[tuple[str, str]],
+        tuple[str, Sequence[str], list[tuple[str, str, str, str, str, str]], int] | None,
+        str | None,
+    ]:
+        from ._repr import MAX_PREVIEW_ROWS
+
+        if self._closed:
+            return [("CLOSED", True)], [], None, "Manifest store is closed."
+
+        n_arrays = len(self.arrays)
+        n_data = len(self._data_grid_shapes)
+        n_coords = len(self._coord_grid_shapes)
+        total_manifest_chunks = sum(len(cmap) for cmap in self.manifest.values())
+        total_missing_chunks = sum(len(keys) for keys in self.missing_chunks.values())
+
+        badges: list[tuple[str, bool]] = [
+            (f"zarr v{self.zarr_format}", False),
+            (f"{n_arrays} arrays", False),
+            (f"{total_manifest_chunks} chunks", False),
+        ]
+        if total_missing_chunks > 0:
+            badges.append((f"{total_missing_chunks} missing", False))
+
+        fields: list[tuple[str, str]] = [
+            ("zarr_format", str(self.zarr_format)),
+            ("dtype", self.dtype),
+            ("arrays", f"{n_arrays} ({n_data} data, {n_coords} coords)"),
+            ("manifest_chunks", str(total_manifest_chunks)),
+            ("missing_chunks", str(total_missing_chunks)),
+            ("decode_chunks", str(self._decode_chunks)),
+        ]
+
+        if n_arrays == 0:
+            return badges, fields, None, "(empty GribManifestStore)"
+
+        rows: list[tuple[str, str, str, str, str, str]] = []
+        for name, meta in list(self.arrays.items())[:MAX_PREVIEW_ROWS]:
+            shape = tuple(meta.get("shape", ()))
+            chunk_cfg = meta.get("chunk_grid", {}).get("configuration", {})
+            chunk_shape = tuple(chunk_cfg.get("chunk_shape", ()))
+            arr_dtype = str(meta.get("data_type", self.dtype))
+            m_cnt = len(self.manifest.get(name, {}))
+            miss_cnt = len(self.missing_chunks.get(name, ()))
+            rows.append((name, str(shape), str(chunk_shape), arr_dtype, str(m_cnt), str(miss_cnt)))
+
+        heading = (
+            f"Arrays (showing {len(rows)} of {n_arrays})" if n_arrays > len(rows) else f"Arrays ({n_arrays})"
+        )
+        table = (
+            heading,
+            ("array", "shape", "chunks", "dtype", "manifest_chunks", "missing_chunks"),
+            rows,
+            n_arrays,
+        )
+        return badges, fields, table, None
+
+    def __repr__(self) -> str:
+        from ._repr import render_text_card
+
+        badges, fields, table, empty_note = self._repr_summary()
+        return render_text_card(
+            "gribx.GribManifestStore",
+            badges=[b for b, _ in badges],
+            fields=fields,
+            table=table,
+            empty_note=empty_note,
+        )
+
+    def _repr_html_(self) -> str:
+        from ._repr import render_html_card
+
+        badges, fields, table, empty_note = self._repr_summary()
+        return render_html_card(
+            "gribx.GribManifestStore",
+            badges=badges,
+            fields=fields,
+            table=table,
+            empty_note=empty_note,
+        )
+
 
 def _wrap_zarr_v3_store(
     manifest_store: GribManifestStore,
@@ -9381,6 +9465,113 @@ class RemoteGribIndex:
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
+
+    def _repr_summary(
+        self,
+    ) -> tuple[
+        str | None,
+        list[tuple[str, bool]],
+        list[tuple[str, str]],
+        tuple[str, Sequence[str], list[tuple[str, str, str, str, str, str]], int] | None,
+        str | None,
+    ]:
+        from ._repr import (
+            MAX_PREVIEW_ROWS,
+            display_path,
+            format_range_or_list,
+            format_value_list,
+        )
+
+        if self._url:
+            clean_url = self._url.split("?", 1)[0].split("#", 1)[0]
+            subtitle = display_path(clean_url) or clean_url
+            source_label = self._url
+        elif self._source is not None:
+            source_label = type(self._source).__name__
+            subtitle = source_label
+        else:
+            source_label = "<stream>"
+            subtitle = None
+
+        if self._source is None:
+            return subtitle, [("CLOSED", True)], [], None, "Remote index is closed."
+
+        n_msgs = len(self._entries)
+        badges: list[tuple[str, bool]] = [(f"{n_msgs} messages", False)]
+        fields: list[tuple[str, str]] = [
+            ("source", source_label),
+            ("messages", str(n_msgs)),
+        ]
+
+        if n_msgs == 0:
+            return subtitle, badges, fields, None, "(empty RemoteGribIndex)"
+
+        if self._metas is None:
+            badges.append(("lazy metadata", False))
+            fields.append(("metadata", "lazy (not cached)"))
+            return subtitle, badges, fields, None, None
+
+        editions = sorted({f"GRIB{m['edition']}" for m in self._metas if m.get("edition") is not None})
+        for ed in editions:
+            badges.append((ed, False))
+
+        short_names = sorted({str(m["shortName"]) for m in self._metas if m.get("shortName") is not None})
+        if short_names:
+            fields.append(("shortNames", format_value_list(short_names)))
+        dates = sorted({str(m["dataDate"]) for m in self._metas if m.get("dataDate") is not None})
+        if dates:
+            fields.append(("dates", format_range_or_list(dates)))
+
+        preview_rows: list[tuple[str, str, str, str, str, str]] = []
+        for idx, meta in enumerate(self._metas[:MAX_PREVIEW_ROWS]):
+            preview_rows.append(
+                (
+                    str(idx),
+                    str(meta.get("shortName", "?")),
+                    str(meta.get("typeOfLevel", "?")),
+                    str(meta.get("level", "?")),
+                    str(meta.get("dataDate", "?")),
+                    str(meta.get("endStep", meta.get("step", "?"))),
+                )
+            )
+        heading = (
+            f"Messages (showing {len(preview_rows)} of {n_msgs})"
+            if n_msgs > len(preview_rows)
+            else f"Messages ({n_msgs})"
+        )
+        table = (
+            heading,
+            ("#", "shortName", "typeOfLevel", "level", "dataDate", "endStep"),
+            preview_rows,
+            n_msgs,
+        )
+        return subtitle, badges, fields, table, None
+
+    def __repr__(self) -> str:
+        from ._repr import render_text_card
+
+        subtitle, badges, fields, table, empty_note = self._repr_summary()
+        return render_text_card(
+            "gribx.RemoteGribIndex",
+            subtitle=subtitle,
+            badges=[b for b, _ in badges],
+            fields=fields,
+            table=table,
+            empty_note=empty_note,
+        )
+
+    def _repr_html_(self) -> str:
+        from ._repr import render_html_card
+
+        subtitle, badges, fields, table, empty_note = self._repr_summary()
+        return render_html_card(
+            "gribx.RemoteGribIndex",
+            subtitle=subtitle,
+            badges=badges,
+            fields=fields,
+            table=table,
+            empty_note=empty_note,
+        )
 
 
 def open_remote_grib_index(
