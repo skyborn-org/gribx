@@ -388,7 +388,7 @@ def test_hygiene_and_rust_quality_commands_match_ci() -> None:
     [
         ("docs/tokens.css", True, "docs"),
         ("docs/index.html", True, "docs"),
-        ("tools/check_contrast.py", True, "L1"),
+        ("tools/check_contrast.py", True, "docs"),
         ("tools/check_wcag_contrast.py", True, "L1"),
         ("src/gribx/_repr.py", True, "L1"),
         ("src/gribx/fieldlist.py", True, "L1"),
