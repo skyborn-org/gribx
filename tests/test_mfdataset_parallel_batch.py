@@ -1099,11 +1099,13 @@ def test_open_mfdataset_falls_back_on_nonconcat_coord_mismatches(tmp_path: Path)
         gribx.open_mfdataset([p_ns, p_sn], combine="by_coords")
 
     for combine_mode in ("concat", "nested"):
-        with gribx.open_mfdataset([p_ns, p_sn], combine=combine_mode, concat_dim="time") as mf_lat:
+        with gribx.open_mfdataset(
+            [p_ns, p_sn], combine=combine_mode, concat_dim="time", squeeze=False
+        ) as mf_lat:
             np.testing.assert_array_equal(mf_lat["latitude"].values, ref_lat["latitude"].values)
             np.testing.assert_array_equal(mf_lat["t"].values, ref_lat["t"].values)
-            assert mf_lat["t"].sel(latitude=90.0).isel(longitude=0).values.tolist() == [10.0, 15.0]
-            assert mf_lat["t"].sel(latitude=-90.0).isel(longitude=0).values.tolist() == [30.0, 35.0]
+            assert mf_lat["t"].sel(latitude=90.0).isel(longitude=0).values.ravel().tolist() == [10.0, 15.0]
+            assert mf_lat["t"].sel(latitude=-90.0).isel(longitude=0).values.ravel().tolist() == [30.0, 35.0]
 
     # 2. Swapped vertical levels ([500, 850] vs [850, 500]) under combine="concat" and "nested"
     def _write_levels(path: Path, data_time: int, level_vals: list[tuple[int, float]]) -> None:
@@ -1153,16 +1155,21 @@ def test_open_mfdataset_falls_back_on_nonconcat_coord_mismatches(tmp_path: Path)
             combine=combine_mode,
             concat_dim="time",
             preprocess=_assign_swapped_levels,
+            squeeze=False,
         ) as mf_swapped:
             np.testing.assert_array_equal(
                 mf_swapped["isobaricInhPa"].values, ref_swapped["isobaricInhPa"].values
             )
             np.testing.assert_array_equal(mf_swapped["t"].values, ref_swapped["t"].values)
-            assert mf_swapped["t"].sel(isobaricInhPa=500).isel(latitude=0, longitude=0).values.tolist() == [
+            assert mf_swapped["t"].sel(isobaricInhPa=500).isel(
+                latitude=0, longitude=0
+            ).values.ravel().tolist() == [
                 100.0,
                 110.0,
             ]
-            assert mf_swapped["t"].sel(isobaricInhPa=850).isel(latitude=0, longitude=0).values.tolist() == [
+            assert mf_swapped["t"].sel(isobaricInhPa=850).isel(
+                latitude=0, longitude=0
+            ).values.ravel().tolist() == [
                 200.0,
                 210.0,
             ]
@@ -1180,6 +1187,7 @@ def test_open_mfdataset_falls_back_on_nonconcat_coord_mismatches(tmp_path: Path)
             [p_lvl0, p_disjoint],
             combine=combine_mode,
             concat_dim="time",
+            squeeze=False,
         ) as mf_disjoint:
             np.testing.assert_array_equal(
                 mf_disjoint["isobaricInhPa"].values, ref_disjoint["isobaricInhPa"].values
