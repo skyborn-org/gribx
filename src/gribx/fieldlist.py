@@ -1151,6 +1151,52 @@ class Field:
             f"dataDate={date!r}, dataTime={time!r}, step={step!r}, edition={ed!r})"
         )
 
+    def _repr_html_(self) -> str:
+        from ._repr import display_path, render_html_card
+
+        meta = self._raw_meta()
+        try:
+            shape: tuple[int, ...] | None = self.shape
+        except (KeyError, TypeError, ValueError):
+            shape = None
+        sn = str(meta.get("shortName", "?"))
+        tol = meta.get("typeOfLevel", "?")
+        lvl = meta.get("level", "?")
+        date = meta.get("dataDate", "?")
+        time = meta.get("dataTime", "?")
+        step = meta.get("endStep", meta.get("step", "?"))
+        ed = meta.get("edition")
+
+        badges: list[tuple[str, bool]] = []
+        if ed is not None:
+            badges.append((f"GRIB{ed}", False))
+        if shape:
+            badges.append((f"shape={shape}", False))
+        badges.append((f"{tol}={lvl}", False))
+
+        fields: list[tuple[str, str]] = [("shortName", sn)]
+        name = meta.get("name")
+        if name:
+            fields.append(("name", str(name)))
+        fields.extend(
+            [
+                ("typeOfLevel", str(tol)),
+                ("level", str(lvl)),
+                ("dataDate", str(date)),
+                ("dataTime", str(time)),
+                ("step", str(step)),
+            ]
+        )
+        grid_type = meta.get("gridType")
+        if grid_type:
+            fields.append(("gridType", str(grid_type)))
+        if shape is not None:
+            fields.append(("shape", str(shape)))
+        src_label = display_path(self.source)
+        if src_label:
+            fields.append(("source", src_label))
+        return render_html_card("gribx.Field", subtitle=sn, badges=badges, fields=fields)
+
 
 def _compact_entries(
     sources: Sequence[_SourceRef],
