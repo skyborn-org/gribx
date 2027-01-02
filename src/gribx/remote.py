@@ -4712,7 +4712,8 @@ async def open_remote_async(
         msg_views = _extract_coalesced_views(coalesced, buffers)
         msg_chunks: list[bytes | memoryview] = [msg_views[i] for i in range(len(matched))]
         del msg_views, buffers
-        ds = _open_from_chunks_and_slice(
+        ds = await asyncio.to_thread(
+            _open_from_chunks_and_slice,
             msg_chunks,
             filter_by_keys,
             dataset_kwargs,
@@ -4741,7 +4742,7 @@ async def open_remote_async(
     prefixes = _extract_coalesced_items(prefix_coalesced, pref_buffers)
 
     for _ in range(_MAX_PREFIX_PROBE_PASSES):
-        bmp_tail_spans = _collect_bitmap_tail_spans(matched, prefixes)
+        bmp_tail_spans = await asyncio.to_thread(_collect_bitmap_tail_spans, matched, prefixes)
         if not bmp_tail_spans:
             break
         bmp_coalesced = coalesce_ranges(
@@ -4755,7 +4756,8 @@ async def open_remote_async(
         for idx, tail_bytes in bmp_tails.items():
             prefixes[idx] = prefixes[idx] + tail_bytes
 
-    plan = _plan_sliced_pull(
+    plan = await asyncio.to_thread(
+        _plan_sliced_pull,
         matched,
         prefixes,
         lat_slice,
@@ -4768,7 +4770,8 @@ async def open_remote_async(
     )
     if plan is not None:
         data_buffers = await gather_coalesced(plan[5])
-        return _finalize_sliced_pull(
+        return await asyncio.to_thread(
+            _finalize_sliced_pull,
             matched,
             plan,
             prefixes,
@@ -4790,7 +4793,8 @@ async def open_remote_async(
         max_chunk_bytes=eff_chunk_bytes,
     )
     tail_buffers = await gather_coalesced(tail_coalesced) if tail_coalesced else []
-    return _finalize_tail_fallback(
+    return await asyncio.to_thread(
+        _finalize_tail_fallback,
         matched,
         prefixes,
         tail_coalesced,
@@ -5185,9 +5189,13 @@ async def download_remote_grib_async(
     """Async counterpart to :func:`download_remote_grib` with bounded streaming memory."""
     out_path = os.fspath(output)
     out_dir = os.path.dirname(os.path.abspath(out_path)) or "."
-    os.makedirs(out_dir, exist_ok=True)
-    if not overwrite and os.path.exists(out_path):
-        raise FileExistsError(f"output path already exists: {out_path!r}")
+
+    def _prepare_download_target() -> None:
+        os.makedirs(out_dir, exist_ok=True)
+        if not overwrite and os.path.exists(out_path):
+            raise FileExistsError(f"output path already exists: {out_path!r}")
+
+    await asyncio.to_thread(_prepare_download_target)
 
     eff_chunk_bytes = _resolve_effective_chunk_bytes(max_chunk_bytes)
     sem = asyncio.Semaphore(
@@ -5259,41 +5267,109 @@ async def download_remote_grib_async(
         )
     downloaded_bytes = 0
     written_bytes = 0
-    fd, tmp_path = tempfile.mkstemp(prefix=".gribx_dl_", suffix=".tmp", dir=out_dir)
-    try:
-        with os.fdopen(fd, "wb") as fh:
-            for w_start in range(0, len(coalesced), window):
-                batch = coalesced[w_start : w_start + window]
-                buffers = list(
-                    await asyncio.gather(
-                        *(fetch_range(url, (int(cr["start"]), int(cr["end_inclusive"]))) for cr in batch)
-                    )
+    io_lock = threading.Lock()
+    fh: Any = None
+    tmp_path: str | None = None
+    io_closed = False
+    replaced = False
+
+    def _open_temp_file() -> None:
+        nonlocal fh, tmp_path
+        with io_lock:
+            if io_closed:
+                return
+            fd, path = tempfile.mkstemp(prefix=".gribx_dl_", suffix=".tmp", dir=out_dir)
+            try:
+                handle = os.fdopen(fd, "wb")
+            except BaseException:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+                raise
+            fh = handle
+            tmp_path = path
+
+    def _write_batch(batch: Sequence[Mapping[str, Any]], buffers: list[bytes]) -> tuple[int, int]:
+        with io_lock:
+            if fh is None or io_closed:
+                return 0, 0
+            batch_downloaded = 0
+            batch_written = 0
+            for cr_idx, cr in enumerate(batch):
+                buf = buffers[cr_idx]
+                buffers[cr_idx] = b""
+                batch_downloaded += len(buf)
+                batch_written += _write_coalesced_chunk_items(
+                    fh,
+                    cr,
+                    buf,
+                    unique_entries,
+                    validate=validate,
+                    strict=strict,
+                    prefer_local=prefer_local,
+                    defs_list=defs_list,
+                    probe_bytes=probe_bytes,
                 )
-                for cr_idx, cr in enumerate(batch):
-                    buf = buffers[cr_idx]
-                    buffers[cr_idx] = b""
-                    downloaded_bytes += len(buf)
-                    written_bytes += _write_coalesced_chunk_items(
-                        fh,
-                        cr,
-                        buf,
-                        unique_entries,
-                        validate=validate,
-                        strict=strict,
-                        prefer_local=prefer_local,
-                        defs_list=defs_list,
-                        probe_bytes=probe_bytes,
-                    )
-                    del buf
-                del buffers
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_path, out_path)
+                del buf
+            return batch_downloaded, batch_written
+
+    def _finalize_temp_file() -> None:
+        nonlocal fh, io_closed, replaced
+        with io_lock:
+            if fh is None or tmp_path is None or io_closed:
+                return
+            handle = fh
+            fh = None
+            io_closed = True
+            try:
+                handle.flush()
+                os.fsync(handle.fileno())
+            finally:
+                handle.close()
+            os.replace(tmp_path, out_path)
+            replaced = True
+
+    def _cleanup_temp_file() -> None:
+        nonlocal fh, io_closed
+        with io_lock:
+            io_closed = True
+            handle = fh
+            fh = None
+            if handle is not None:
+                try:
+                    handle.close()
+                except OSError:
+                    pass
+            if tmp_path is not None and not replaced:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+    try:
+        await asyncio.to_thread(_open_temp_file)
+        for w_start in range(0, len(coalesced), window):
+            batch = coalesced[w_start : w_start + window]
+            buffers = list(
+                await asyncio.gather(
+                    *(fetch_range(url, (int(cr["start"]), int(cr["end_inclusive"]))) for cr in batch)
+                )
+            )
+            batch_dl, batch_wr = await asyncio.to_thread(_write_batch, batch, buffers)
+            downloaded_bytes += batch_dl
+            written_bytes += batch_wr
+            del buffers
+        await asyncio.to_thread(_finalize_temp_file)
     except BaseException:
         try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
+            await asyncio.to_thread(_cleanup_temp_file)
+        except BaseException:
+            _cleanup_temp_file()
         raise
 
     return _build_transfer_stats(
