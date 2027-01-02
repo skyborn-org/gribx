@@ -34,7 +34,7 @@ use super::{
     make_stderr_reporter, merge_pydicts, parse_grib1_encode_spec, parse_grib1_packing,
     parse_grib1_template_overrides, parse_grib2_encode_spec, parse_packing_spec,
     parse_progress_arg, parse_template_overrides, path_target_name, write_progress_to_pydict,
-    PyJumpInfo, PyProgressArg, SendBytes, SendValues,
+    InputPins, PyJumpInfo, PyProgressArg, SendBytes, SendValues,
 };
 use crate::ffi::{detach_scoped, detach_serial};
 
@@ -452,7 +452,7 @@ fn write_grib_from_template_file<'py>(
     .map_err(encode_err_to_py)?;
     let reg = reg_arc.as_deref().unwrap_or_else(|| Registry::global());
 
-    let mut owners: Vec<Py<PyAny>> = Vec::new();
+    let mut pins = InputPins::new(py);
     let mut var_values: Vec<SendValues> = Vec::new();
     let mut jobs: Vec<PreparedTplJob> = Vec::new();
 
@@ -473,7 +473,7 @@ fn write_grib_from_template_file<'py>(
         let match_pid: Option<i64> = tup.get_item(3)?.extract()?;
         let fb_sn: Option<String> = tup.get_item(4)?.extract()?;
         let fb_pid: Option<i64> = tup.get_item(5)?.extract()?;
-        let send_vals = extract_input_values(&tup.get_item(6)?, &mut owners)?;
+        let send_vals = extract_input_values(&tup.get_item(6)?, &mut pins)?;
         let field_metas_obj = tup.get_item(7)?;
         let field_metas: Vec<Option<Bound<'_, PyDict>>> = field_metas_obj.extract()?;
         let n_fields = field_metas.len();
@@ -690,7 +690,7 @@ fn write_grib_from_template_file<'py>(
         bundle_submessages,
         batches,
     )?;
-    drop(owners);
+    drop(pins);
     Ok(out)
 }
 
@@ -2023,8 +2023,8 @@ impl PyGribWriter {
             }
         }
         let default_ed = edition.unwrap_or(2);
-        let mut owners: Vec<Py<PyAny>> = Vec::with_capacity(2);
-        let send_vals = extract_input_values(values, &mut owners)?;
+        let mut pins = InputPins::with_capacity(py, 2);
+        let send_vals = extract_input_values(values, &mut pins)?;
         let call_overlay = load_registry_with_opt_overlay(definitions_path)?;
         let reg = self.effective_registry(&call_overlay);
 
@@ -2080,7 +2080,7 @@ impl PyGribWriter {
         }
 
         let job = if let Some(tmpl_obj) = template {
-            let send_tmpl = extract_bytes_like(py, tmpl_obj, &mut owners)?;
+            let send_tmpl = extract_bytes_like(py, tmpl_obj, &mut pins.objs)?;
             let eff_meta = merge_pydicts(py, meta.as_ref(), key_overrides.as_ref())?;
             if default_ed == 1 {
                 let tpl_packing = build_tpl_grib1_packing(
@@ -2400,7 +2400,7 @@ impl PyGribWriter {
         })
         .map_err(encode_err_to_py)?;
 
-        drop(owners);
+        drop(pins);
         self.emit_cb_outside_detach(py, None, false)?;
         Ok(written)
     }
@@ -2452,7 +2452,7 @@ impl PyGribWriter {
             .as_ref()
             .or(self.template_file.as_ref())
             .cloned();
-        let mut owners: Vec<Py<PyAny>> = Vec::new();
+        let mut pins = InputPins::new(py);
         let mut val_store: Vec<SendValues> = Vec::new();
         let mut tpl_store: Vec<SendBytes> = Vec::new();
         let self_tpl_idx = self.template_bytes.as_ref().map(|tb| {
@@ -2473,7 +2473,7 @@ impl PyGribWriter {
                     tup.len()
                 )));
             }
-            let values = extract_input_values(&tup.get_item(0)?, &mut owners)?;
+            let values = extract_input_values(&tup.get_item(0)?, &mut pins)?;
             let val_len = values.len();
             let val_idx = val_store.len();
             val_store.push(values);
@@ -2491,7 +2491,7 @@ impl PyGribWriter {
             let row_tmpl: Option<SendBytes> = if tmpl_obj.is_none() {
                 None
             } else {
-                Some(extract_bytes_like(py, &tmpl_obj, &mut owners)?)
+                Some(extract_bytes_like(py, &tmpl_obj, &mut pins.objs)?)
             };
             let sub_idx_opt: Option<usize> = tup.get_item(7)?.extract()?;
             let ko_obj = tup.get_item(8)?;
@@ -2612,7 +2612,7 @@ impl PyGribWriter {
             build_detached_batches(&jobs, &val_store, &tpl_store, tpl_file_opt.as_deref())?;
         let written = run_detached_batches(self, py, bundle_submessages, batches)?;
 
-        drop(owners);
+        drop(pins);
         Ok(written)
     }
 
@@ -2699,8 +2699,8 @@ impl PyGribWriter {
             }
         }
 
-        let mut owners: Vec<Py<PyAny>> = Vec::with_capacity(2);
-        let send_vals = extract_input_values(values_2d, &mut owners)?;
+        let mut pins = InputPins::with_capacity(py, 2);
+        let send_vals = extract_input_values(values_2d, &mut pins)?;
         let total_vals = send_vals.len();
         if total_vals % n_fields != 0 {
             return Err(PyValueError::new_err(format!(
@@ -2760,7 +2760,7 @@ impl PyGribWriter {
         let val_store = [send_vals];
         let mut tpl_store: Vec<SendBytes> = Vec::with_capacity(1);
         let tpl_idx_opt = if let Some(tb_obj) = template_bytes {
-            tpl_store.push(extract_bytes_like(py, tb_obj, &mut owners)?);
+            tpl_store.push(extract_bytes_like(py, tb_obj, &mut pins.objs)?);
             Some(0usize)
         } else {
             self.template_bytes.as_ref().map(|tb| {
@@ -2873,7 +2873,7 @@ impl PyGribWriter {
             build_detached_batches(&jobs, &val_store, &tpl_store, eff_tpl_file.as_deref())?;
         let written = run_detached_batches(self, py, bundle_submessages, batches)?;
 
-        drop(owners);
+        drop(pins);
         Ok(written)
     }
 
