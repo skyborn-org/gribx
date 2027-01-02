@@ -2111,20 +2111,28 @@ class FieldList(Sequence[Field]):
 
         missing_f = float(missing_value)
 
+        def _decode_and_shape(
+            decode_fn: Any,
+            arg: Any,
+            count: int,
+            entry_alt: bool,
+        ) -> Any:
+            decoded = decode_fn(
+                arg,
+                dtype=rust_dt,
+                missing_value=missing_f,
+                apply_alternative_row_scan=entry_alt,
+            )
+            if needs_cast:
+                decoded = decoded.astype(np_dt, copy=False)
+            return decoded.reshape((count,) + field_shape)
+
         # Fast path: single non-catalog source with homogeneous shape decodes straight into one buffer.
         if len(self._sources) == 1 and not self._sources[0].is_catalog_lazy:
             idx = self._sources[0].index
             assert idx is not None
             msg_indices = [m for _, m in self._entries]
-            arr = idx.decode_batch(
-                msg_indices,
-                dtype=rust_dt,
-                missing_value=missing_f,
-                apply_alternative_row_scan=alt_scan,
-            )
-            if needs_cast:
-                arr = arr.astype(np_dt, copy=False)
-            return arr.reshape((n,) + field_shape)
+            return _decode_and_shape(idx.decode_batch, msg_indices, n, alt_scan)
 
         try:
             from . import _gribx_rs
@@ -2161,27 +2169,11 @@ class FieldList(Sequence[Field]):
             (idx_key, entry_alt), items = next(iter(grouped.items()))
             idx = idx_by_id[idx_key]
             msg_indices = [m for _, m in items]
-            arr = idx.decode_batch(
-                msg_indices,
-                dtype=rust_dt,
-                missing_value=missing_f,
-                apply_alternative_row_scan=entry_alt,
-            )
-            if needs_cast:
-                arr = arr.astype(np_dt, copy=False)
-            return arr.reshape((n,) + field_shape)
+            return _decode_and_shape(idx.decode_batch, msg_indices, n, entry_alt)
 
         if all_local and len(alt_flags) == 1:
             assert decode_batch_multi is not None
-            arr = decode_batch_multi(
-                resolved_targets,
-                dtype=rust_dt,
-                missing_value=missing_f,
-                apply_alternative_row_scan=next(iter(alt_flags)),
-            )
-            if needs_cast:
-                arr = arr.astype(np_dt, copy=False)
-            return arr.reshape((n,) + field_shape)
+            return _decode_and_shape(decode_batch_multi, resolved_targets, n, next(iter(alt_flags)))
 
         out = np.empty((n,) + field_shape, dtype=np_dt)
         local_groups_by_alt: dict[bool, list[tuple[Any, list[tuple[int, int]]]]] = {}
@@ -2203,31 +2195,17 @@ class FieldList(Sequence[Field]):
                     for pos, grib_msg_idx in items:
                         out_positions.append(pos)
                         bucket_targets.append((idx, grib_msg_idx))
-                decoded = decode_batch_multi(
-                    bucket_targets,
-                    dtype=rust_dt,
-                    missing_value=missing_f,
-                    apply_alternative_row_scan=entry_alt,
+                out[out_positions] = _decode_and_shape(
+                    decode_batch_multi, bucket_targets, len(out_positions), entry_alt
                 )
-                if needs_cast:
-                    decoded = decoded.astype(np_dt, copy=False)
-                out[out_positions] = decoded.reshape((len(out_positions),) + field_shape)
             else:
                 idx, items = local_groups[0]
                 fallback_groups.append((idx, entry_alt, items))
 
         for idx, entry_alt, items in fallback_groups:
             msg_indices = [m for _, m in items]
-            decoded = idx.decode_batch(
-                msg_indices,
-                dtype=rust_dt,
-                missing_value=missing_f,
-                apply_alternative_row_scan=entry_alt,
-            )
-            if needs_cast:
-                decoded = decoded.astype(np_dt, copy=False)
             out_positions = [pos for pos, _ in items]
-            out[out_positions] = decoded.reshape((len(items),) + field_shape)
+            out[out_positions] = _decode_and_shape(idx.decode_batch, msg_indices, len(items), entry_alt)
 
         return out
 

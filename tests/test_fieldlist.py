@@ -1742,21 +1742,27 @@ def test_field_table_bounded_repr_to_string_and_edge_cases() -> None:
     assert "... (6 rows omitted)" in xss_html
 
 
-def test_fieldlist_multifile_to_numpy_uses_decode_batch_multi(
+def _write_alt_scan_grib_files(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+    *,
+    prefix: str,
+    n_files: int,
+    ni: int,
+    nj: int,
+    base_temp: float,
+    file_step: float,
+    level_step: float,
+    nan_target: tuple[int, int] | None = None,
+) -> list[Path]:
     import gribx
-    from gribx import _gribx_rs
 
-    ni, nj = 8, 6
     grid_alt = {**_make_grid(ni, nj), "alternativeRowScanning": 1}
     files: list[Path] = []
-    for f_i in range(4):
+    for f_i in range(n_files):
         msgs: list[bytes] = []
         for lvl_i, lvl in enumerate((500, 850)):
-            vals = _make_values(nj, ni, 260.0 + f_i * 5.0 + lvl_i * 2.5)
-            if f_i == 2 and lvl_i == 1:
+            vals = _make_values(nj, ni, base_temp + f_i * file_step + lvl_i * level_step)
+            if nan_target == (f_i, lvl_i):
                 vals = vals.copy()
                 vals[1, 2] = np.nan
             raw_vals = vals.copy()
@@ -1777,9 +1783,31 @@ def test_fieldlist_multifile_to_numpy_uses_decode_batch_multi(
                     bits_per_value=16,
                 )
             )
-        p = tmp_path / f"mf_{f_i}.grib2"
+        p = tmp_path / f"{prefix}_{f_i}.grib2"
         p.write_bytes(b"".join(msgs))
         files.append(p)
+    return files
+
+
+def test_fieldlist_multifile_to_numpy_uses_decode_batch_multi(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import gribx
+    from gribx import _gribx_rs
+
+    ni, nj = 8, 6
+    files = _write_alt_scan_grib_files(
+        tmp_path,
+        prefix="mf",
+        n_files=4,
+        ni=ni,
+        nj=nj,
+        base_temp=260.0,
+        file_step=5.0,
+        level_step=2.5,
+        nan_target=(2, 1),
+    )
 
     fl = gribx.open_fieldlist(files)
     # Interleave order across files to verify exact entry ordering
@@ -1963,33 +1991,16 @@ def test_fieldlist_mixed_remote_and_row_scan_preserves_order_and_semantics(
 
     # Part A: Mixed local GribIndex (2 handles) + duck-typed RemoteGribIndex (1 handle)
     ni, nj = 8, 6  # 48 points
-    grid_alt = {**_make_grid(ni, nj), "alternativeRowScanning": 1}
-    local_paths: list[Path] = []
-    for f_i in range(3):
-        msgs = []
-        for lvl_i, lvl in enumerate((500, 850)):
-            vals = _make_values(nj, ni, 250.0 + f_i * 10.0 + lvl_i * 3.0)
-            raw_vals = vals.copy()
-            raw_vals[1::2, :] = raw_vals[1::2, ::-1]
-            msgs.append(
-                gribx.encode_grib2_message(
-                    raw_vals.ravel(),
-                    {
-                        **grid_alt,
-                        "shortName": "t",
-                        "typeOfLevel": "isobaricInhPa",
-                        "level": lvl,
-                        "dataDate": 20240701 + f_i,
-                        "dataTime": 0,
-                        "step": 0,
-                    },
-                    packing="simple",
-                    bits_per_value=16,
-                )
-            )
-        p = tmp_path / f"mix_{f_i}.grib2"
-        p.write_bytes(b"".join(msgs))
-        local_paths.append(p)
+    local_paths = _write_alt_scan_grib_files(
+        tmp_path,
+        prefix="mix",
+        n_files=3,
+        ni=ni,
+        nj=nj,
+        base_temp=250.0,
+        file_step=10.0,
+        level_step=3.0,
+    )
 
     fl_l0 = gribx.open_fieldlist(local_paths[0])
     fl_l1 = gribx.open_fieldlist(local_paths[1])
