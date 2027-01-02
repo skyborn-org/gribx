@@ -263,6 +263,17 @@ def test_cli_probe_remote_json_human_and_error_timeout_handling(tmp_path: Path) 
         proc_human = _run_cli("probe-remote", url)
         assert "Remote GRIB probe:" in proc_human.stdout
         assert "short_name" in proc_human.stdout
+
+        proc_conc = _run_cli("probe-remote", url, "--stride", "auto", "--max-concurrency", "4", "--json")
+        conc_data = json.loads(proc_conc.stdout)
+        assert conc_data["count"] == 3
+        assert [e["msg_index"] for e in conc_data["entries"]] == [0, 1, 2]
+
+        for bad_conc in ("0", "-2"):
+            bad_conc_proc = _run_cli("probe-remote", url, "--max-concurrency", bad_conc, check=False)
+            assert bad_conc_proc.returncode == 1
+            assert "--max-concurrency" in bad_conc_proc.stderr
+            assert "Traceback" not in bad_conc_proc.stderr
     finally:
         server.shutdown()
         server.server_close()

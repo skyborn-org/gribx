@@ -1897,6 +1897,8 @@ def _cmd_probe_remote(args: argparse.Namespace) -> int:
         raise ValueError(f"--probe-bytes must be >= 64, got {args.probe_bytes}")
     if args.max_messages < 1:
         raise ValueError(f"--max-messages must be >= 1, got {args.max_messages}")
+    if args.max_concurrency is not None and args.max_concurrency < 1:
+        raise ValueError(f"--max-concurrency must be >= 1, got {args.max_concurrency}")
 
     stride = _parse_stride_arg(args.stride)
     entries = probe_remote_index(
@@ -1910,6 +1912,7 @@ def _cmd_probe_remote(args: argparse.Namespace) -> int:
         allow_env_proxy=args.allow_env_proxy,
         prefer_local=args.prefer_local,
         definitions_path=args.definitions_path,
+        max_concurrency=args.max_concurrency,
     )
 
     if args.json:
@@ -2366,6 +2369,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=2,
         help="Bounded retry count on transient HTTP failures (default: 2).",
+    )
+    p_prem.add_argument(
+        "--max-concurrency",
+        type=int,
+        default=None,
+        help="Maximum concurrent HTTP Range probes for fixed-stride discovery (default: 8).",
     )
     p_prem.add_argument(
         "--allow-env-proxy",
