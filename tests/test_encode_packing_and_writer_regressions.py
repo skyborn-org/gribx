@@ -286,11 +286,14 @@ def test_encode_writable_concurrent_mutation_and_readonly_pin_safety(
     ro_2d.flags.writeable = False
     ro_writer_path = tmp_path / f"ro_{dtype.__name__}.grib2"
     with gribx.GribWriter(ro_writer_path) as w:
-        w.write_one(ro_arr, meta, packing="ieee", precision=precision)
+        w._rs.write_one(ro_arr, meta, packing="ieee", precision=precision)
         w._rs.write_batch([(ro_arr, meta, "ieee", None, None, precision, None, None, None)])
-        w._rs.write_2d_fields(ro_2d, [meta, meta], packing="ieee", precision=precision)
-    ro_batch_vals = gribx.GribIndex.open(str(ro_writer_path)).decode_one(0, dtype="float64").reshape(shape)
-    np.testing.assert_allclose(ro_batch_vals, ro_arr, rtol=0.0, atol=0.0)
+        w._rs.write_batch_contiguous(ro_2d, [meta, meta], packing="ieee", precision=precision)
+    ro_idx = gribx.GribIndex.open(str(ro_writer_path))
+    assert ro_idx.count == 4
+    for msg_i in range(4):
+        ro_vals = ro_idx.decode_one(msg_i, dtype="float64").reshape(shape)
+        np.testing.assert_allclose(ro_vals, ro_arr, rtol=0.0, atol=0.0)
     assert sys.getrefcount(ro_arr) == ref_before
 
     # 2) Read-only view of a writable base must snapshot-copy rather than race with base mutation.
@@ -345,10 +348,16 @@ def test_encode_writable_concurrent_mutation_and_readonly_pin_safety(
                 )
                 vals = gribx.GribIndex.from_bytes(msg).decode_one(0, dtype="float64")
                 assert np.all(vals == vals[0])
-                w.write_one(mut_arr, meta, packing="ieee", precision=precision)
+                w._rs.write_one(mut_arr, meta, packing="ieee", precision=precision)
     finally:
         stop_mut.set()
         t_mut.join()
+
+    mut_idx = gribx.GribIndex.open(str(mut_path))
+    assert mut_idx.count == 25
+    for msg_i in range(25):
+        mut_vals = mut_idx.decode_one(msg_i, dtype="float64")
+        assert np.all(mut_vals == mut_vals[0])
 
     # Concurrent resize((0,), refcheck=False) on writable buffers must either snapshot cleanly or raise ValueError.
     for _ in range(15):
