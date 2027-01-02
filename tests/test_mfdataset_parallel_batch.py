@@ -1089,13 +1089,21 @@ def test_open_mfdataset_falls_back_on_nonconcat_coord_mismatches(tmp_path: Path)
         assert mf_mod._unwrap_gribx_ondisk_array(d_ns._variables["t"]._data) is not None
         assert mf_mod._unwrap_gribx_ondisk_array(d_sn._variables["t"]._data) is not None
         assert mf_mod._find_lazy_concat_dim([d_ns, d_sn], "by_coords", None) is None
-        ref_lat = xr.combine_by_coords([d_ns, d_sn], combine_attrs="override", join="outer")
+        assert mf_mod._find_lazy_concat_dim([d_ns, d_sn], "concat", "time") is None
+        assert mf_mod._find_lazy_concat_dim([d_ns, d_sn], "nested", "time") is None
+        with pytest.raises(ValueError, match="latitude"):
+            xr.combine_by_coords([d_ns, d_sn], combine_attrs="override", join="outer")
+        ref_lat = xr.concat([d_ns, d_sn], dim="time", combine_attrs="override", join="outer")
 
-    with gribx.open_mfdataset([p_ns, p_sn], combine="by_coords") as mf_lat:
-        np.testing.assert_array_equal(mf_lat["latitude"].values, ref_lat["latitude"].values)
-        np.testing.assert_array_equal(mf_lat["t"].values, ref_lat["t"].values, equal_nan=True)
-        assert mf_lat["t"].sel(latitude=90.0).isel(longitude=0).values.tolist() == [10.0, 15.0]
-        assert mf_lat["t"].sel(latitude=-90.0).isel(longitude=0).values.tolist() == [30.0, 35.0]
+    with pytest.raises(ValueError, match="latitude"):
+        gribx.open_mfdataset([p_ns, p_sn], combine="by_coords")
+
+    for combine_mode in ("concat", "nested"):
+        with gribx.open_mfdataset([p_ns, p_sn], combine=combine_mode, concat_dim="time") as mf_lat:
+            np.testing.assert_array_equal(mf_lat["latitude"].values, ref_lat["latitude"].values)
+            np.testing.assert_array_equal(mf_lat["t"].values, ref_lat["t"].values, equal_nan=True)
+            assert mf_lat["t"].sel(latitude=90.0).isel(longitude=0).values.tolist() == [10.0, 15.0]
+            assert mf_lat["t"].sel(latitude=-90.0).isel(longitude=0).values.tolist() == [30.0, 35.0]
 
     # 2. Swapped vertical levels ([500, 850] vs [850, 500]) under combine="concat" and "nested"
     def _write_levels(path: Path, data_time: int, level_vals: list[tuple[int, float]]) -> None:
