@@ -12113,7 +12113,7 @@ mod tests {
 
     #[test]
     fn grib1_matrix_compare_and_repack_decode_full_matrix() {
-        let reg = Registry::default();
+        let reg = Registry::global();
         let dir = TempDir::new("matrix_compare_repack");
         let raw_a: Vec<u8> = (1u8..=16u8).collect();
         let mut raw_b = raw_a.clone();
@@ -12133,14 +12133,14 @@ mod tests {
             check_values: true,
             ..CompareConfig::default()
         };
-        let eq_rep = compare_grib_files(&pa, &pa2, &cmp_cfg, &reg).unwrap();
+        let eq_rep = compare_grib_files(&pa, &pa2, &cmp_cfg, reg).unwrap();
         assert!(eq_rep.is_equal);
         assert_eq!(eq_rep.compared_count, 1);
 
-        let diff_rep = compare_grib_files(&pa, &pb, &cmp_cfg, &reg).unwrap();
+        let diff_rep = compare_grib_files(&pa, &pb, &cmp_cfg, reg).unwrap();
         assert!(!diff_rep.is_equal);
-        assert_eq!(diff_rep.diffs.len(), 1);
-        assert_eq!(diff_rep.diffs[0].value_mismatches, 1);
+        assert_eq!(diff_rep.differing_messages.len(), 1);
+        assert_eq!(diff_rep.differing_messages[0].value_mismatches, 1);
 
         // Repack decodes all 16 matrix values cleanly before template grid-point check.
         let repack_err = repack_grib_file(
@@ -12150,7 +12150,7 @@ mod tests {
                 packing: "grid_simple".to_string(),
                 ..RepackConfig::default()
             },
-            &reg,
+            reg,
         )
         .unwrap_err();
         assert!(

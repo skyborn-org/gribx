@@ -2702,10 +2702,10 @@ mod tests {
         let raw_vals: Vec<u8> = (1u8..=16u8).collect();
         let msg = crate::test_support::build_grib1_matrix_message(&raw_vals, 2, 2);
         let gf = GribFile::from_bytes(msg);
-        let reg = gribx_registry::Registry::default();
+        let reg = gribx_registry::Registry::global();
         let subs = gf.submessages();
         let meta =
-            crate::header::extract_submessage_meta(gf.as_bytes(), &subs[0], &reg, false, false);
+            crate::header::extract_submessage_meta(gf.as_bytes(), &subs[0], reg, false, false);
 
         let full = decode_submessage_arrow(
             gf.as_bytes(),
