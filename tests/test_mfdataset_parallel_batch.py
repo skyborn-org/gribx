@@ -1101,7 +1101,7 @@ def test_open_mfdataset_falls_back_on_nonconcat_coord_mismatches(tmp_path: Path)
     for combine_mode in ("concat", "nested"):
         with gribx.open_mfdataset([p_ns, p_sn], combine=combine_mode, concat_dim="time") as mf_lat:
             np.testing.assert_array_equal(mf_lat["latitude"].values, ref_lat["latitude"].values)
-            np.testing.assert_array_equal(mf_lat["t"].values, ref_lat["t"].values, equal_nan=True)
+            np.testing.assert_array_equal(mf_lat["t"].values, ref_lat["t"].values)
             assert mf_lat["t"].sel(latitude=90.0).isel(longitude=0).values.tolist() == [10.0, 15.0]
             assert mf_lat["t"].sel(latitude=-90.0).isel(longitude=0).values.tolist() == [30.0, 35.0]
 
@@ -1157,7 +1157,7 @@ def test_open_mfdataset_falls_back_on_nonconcat_coord_mismatches(tmp_path: Path)
             np.testing.assert_array_equal(
                 mf_swapped["isobaricInhPa"].values, ref_swapped["isobaricInhPa"].values
             )
-            np.testing.assert_array_equal(mf_swapped["t"].values, ref_swapped["t"].values, equal_nan=True)
+            np.testing.assert_array_equal(mf_swapped["t"].values, ref_swapped["t"].values)
             assert mf_swapped["t"].sel(isobaricInhPa=500).isel(latitude=0, longitude=0).values.tolist() == [
                 100.0,
                 110.0,
@@ -1184,4 +1184,4 @@ def test_open_mfdataset_falls_back_on_nonconcat_coord_mismatches(tmp_path: Path)
             np.testing.assert_array_equal(
                 mf_disjoint["isobaricInhPa"].values, ref_disjoint["isobaricInhPa"].values
             )
-            np.testing.assert_array_equal(mf_disjoint["t"].values, ref_disjoint["t"].values, equal_nan=True)
+            np.testing.assert_array_equal(mf_disjoint["t"].values, ref_disjoint["t"].values)
