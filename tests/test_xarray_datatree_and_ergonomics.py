@@ -861,9 +861,103 @@ def test_decode_cf_and_cache_kwargs_across_shared_xarray_readers(tmp_path: Path)
         assert not _has_memory_cached_array(ds_fl_chunked["t"].variable._data)
         assert ds_fl_chunked["t"].chunks is not None
 
-    # 5. Unknown keyword arguments still raise TypeError across all callers
+    # 5. gribx.open_mfdataset: decode_cf, cache, chunks, engine=GribxBackendEntrypoint (local & remote)
+    with gribx.open_mfdataset(
+        [single_path, second_path],
+        decode_cf=False,
+        cache=False,
+        cf_grid_mapping=True,
+        engine=GribxBackendEntrypoint,
+    ) as ds_mf_raw:
+        assert not np.issubdtype(ds_mf_raw["time"].dtype, np.datetime64)
+        assert not np.issubdtype(ds_mf_raw["step"].dtype, np.timedelta64)
+        assert "crs" in ds_mf_raw.data_vars
+        assert "crs" not in ds_mf_raw.coords
+        assert not _has_memory_cached_array(ds_mf_raw["t"].variable._data)
+
+    with gribx.open_mfdataset(
+        [single_path, second_path],
+        decode_cf=True,
+        cache=True,
+        cf_grid_mapping=True,
+        engine="gribx",
+    ) as ds_mf_cached:
+        assert np.issubdtype(ds_mf_cached["time"].dtype, np.datetime64)
+        assert np.issubdtype(ds_mf_cached["step"].dtype, np.timedelta64)
+        assert "crs" in ds_mf_cached.coords
+        assert isinstance(ds_mf_cached["t"].variable._data, xr.core.indexing.MemoryCachedArray)
+        # Lazy combine must not eagerly materialize data during open_mfdataset
+        assert isinstance(
+            ds_mf_cached["t"].variable._data.array,
+            xr.core.indexing.LazilyIndexedArray,
+        )
+        arr_mf = ds_mf_cached["t"].to_numpy()
+        assert isinstance(
+            ds_mf_cached["t"].variable._data.array,
+            xr.core.indexing.NumpyIndexingAdapter,
+        )
+        assert arr_mf.shape == (2, 3, 4)
+        np.testing.assert_allclose(arr_mf[0], pl_vals.astype(np.float32), atol=1e-2)
+        np.testing.assert_allclose(arr_mf[1], (pl_vals + 1.0).astype(np.float32), atol=1e-2)
+
+    for cache_opt in (None, True):
+        with gribx.open_mfdataset(
+            [single_path, second_path],
+            chunks="auto",
+            cache=cache_opt,
+            engine=GribxBackendEntrypoint,
+        ) as ds_mf_chunked:
+            assert not _has_memory_cached_array(ds_mf_chunked["t"].variable._data)
+            assert ds_mf_chunked["t"].chunks is not None
+
+    fsspec = pytest.importorskip("fsspec")
+    mem_fs = fsspec.filesystem("memory")
+    remote_paths = [
+        "/gribx_decode_cf_cache_test/step6.grib2",
+        "/gribx_decode_cf_cache_test/step12.grib2",
+    ]
+    mem_fs.pipe(remote_paths[0], single_path.read_bytes())
+    mem_fs.pipe(remote_paths[1], second_path.read_bytes())
+    try:
+        open_files = [fsspec.open(f"memory://{rp}", "rb") for rp in remote_paths]
+        with gribx.open_mfdataset(
+            open_files,
+            decode_cf=False,
+            cache=False,
+            engine=GribxBackendEntrypoint,
+        ) as ds_rem_raw:
+            assert not np.issubdtype(ds_rem_raw["time"].dtype, np.datetime64)
+            assert not np.issubdtype(ds_rem_raw["step"].dtype, np.timedelta64)
+            assert not _has_memory_cached_array(ds_rem_raw["t"].variable._data)
+            np.testing.assert_allclose(ds_rem_raw["t"].to_numpy()[0], pl_vals.astype(np.float32), atol=1e-2)
+
+        open_files_cached = [fsspec.open(f"memory://{rp}", "rb") for rp in remote_paths]
+        with gribx.open_mfdataset(
+            open_files_cached,
+            decode_cf=True,
+            cache=True,
+            engine=GribxBackendEntrypoint,
+        ) as ds_rem_cf:
+            assert np.issubdtype(ds_rem_cf["time"].dtype, np.datetime64)
+            assert np.issubdtype(ds_rem_cf["step"].dtype, np.timedelta64)
+            assert isinstance(ds_rem_cf["t"].variable._data, xr.core.indexing.MemoryCachedArray)
+            assert isinstance(
+                ds_rem_cf["t"].variable._data.array,
+                xr.core.indexing.LazilyIndexedArray,
+            )
+            np.testing.assert_allclose(ds_rem_cf["t"].to_numpy()[0], pl_vals.astype(np.float32), atol=1e-2)
+    finally:
+        for rp in remote_paths:
+            if mem_fs.exists(rp):
+                mem_fs.rm(rp)
+
+    with pytest.raises(ValueError, match="only engine=='gribx' is supported"):
+        gribx.open_mfdataset([single_path, second_path], engine="netcdf4")
+
+    # 6. Unknown keyword arguments still raise TypeError across all callers
     for bad_call in (
         lambda: gribx.open_datasets(single_path, unknown_kwarg=True),
+        lambda: gribx.open_mfdataset([single_path, second_path], unknown_kwarg=True),
         lambda: ep.open_groups_as_dict(single_path, unknown_kwarg=True),
         lambda: fl_single.to_xarray(unknown_kwarg=True),
         lambda: fl_single.to_datasets(unknown_kwarg=True),
