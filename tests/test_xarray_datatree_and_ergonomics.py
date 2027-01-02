@@ -680,3 +680,196 @@ def test_errors_fallback_when_grib_errors_omitted(tmp_path: Path) -> None:
         ) as ds_mf:
             assert ds_mf["t"].shape == (2, 3, 4)
         assert h_mf.records == []
+
+
+def _has_memory_cached_array(data: Any) -> bool:
+    if hasattr(data, "__dask_graph__"):
+        return any(
+            isinstance(v, xr.core.indexing.MemoryCachedArray) or "MemoryCachedArray" in repr(v)
+            for v in data.__dask_graph__().values()
+        )
+    cur = data
+    for _ in range(8):
+        if isinstance(cur, xr.core.indexing.MemoryCachedArray):
+            return True
+        nxt = getattr(cur, "array", None)
+        if nxt is None or nxt is cur:
+            break
+        cur = nxt
+    return False
+
+
+def test_decode_cf_and_cache_kwargs_across_shared_xarray_readers(tmp_path: Path) -> None:
+    from gribx.xarray_plugin import GribxBackendEntrypoint
+
+    sfc_vals = np.linspace(100000.0, 101100.0, 12, dtype=np.float64).reshape(3, 4)
+    pl_vals = np.linspace(250.0, 261.0, 12, dtype=np.float64).reshape(3, 4)
+
+    msg_sp = _encode_g2_grid(sfc_vals, shortName="sp", typeOfLevel="surface", level=0, forecastTime=6)
+    msg_t = _encode_g2_grid(pl_vals, shortName="t", typeOfLevel="isobaricInhPa", level=500, forecastTime=6)
+
+    mixed_path = tmp_path / "mixed_decode_cf_cache.grib2"
+    mixed_path.write_bytes(msg_sp + msg_t)
+
+    single_path = tmp_path / "single_decode_cf_cache.grib2"
+    single_path.write_bytes(msg_t)
+
+    second_path = tmp_path / "second_decode_cf_cache.grib2"
+    second_path.write_bytes(
+        _encode_g2_grid(pl_vals + 1.0, shortName="t", typeOfLevel="isobaricInhPa", level=500, forecastTime=12)
+    )
+
+    # 1. gribx.open_datasets: decode_cf=False / True, drop_variables, cf_grid_mapping, cache=False / True
+    dss_raw = gribx.open_datasets(
+        mixed_path,
+        decode_cf=False,
+        cf_grid_mapping=True,
+        drop_variables=["sp"],
+    )
+    try:
+        assert dss_raw
+        assert all("sp" not in ds.variables for ds in dss_raw)
+        t_ds_raw = next(ds for ds in dss_raw if "t" in ds.data_vars)
+        assert not np.issubdtype(t_ds_raw["time"].dtype, np.datetime64)
+        assert not np.issubdtype(t_ds_raw["step"].dtype, np.timedelta64)
+        assert "crs" in t_ds_raw.data_vars
+        assert "crs" not in t_ds_raw.coords
+    finally:
+        for ds in dss_raw:
+            ds.close()
+
+    dss_cf = gribx.open_datasets(mixed_path, decode_cf=True, cf_grid_mapping=True)
+    try:
+        t_ds_cf = next(ds for ds in dss_cf if "t" in ds.data_vars)
+        assert np.issubdtype(t_ds_cf["time"].dtype, np.datetime64)
+        assert np.issubdtype(t_ds_cf["step"].dtype, np.timedelta64)
+        assert "crs" in t_ds_cf.coords
+    finally:
+        for ds in dss_cf:
+            ds.close()
+
+    dss_cached = gribx.open_datasets(single_path, cache=True)
+    try:
+        assert len(dss_cached) == 1
+        assert isinstance(dss_cached[0]["t"].variable._data, xr.core.indexing.MemoryCachedArray)
+        arr1 = dss_cached[0]["t"].to_numpy()
+        assert isinstance(
+            dss_cached[0]["t"].variable._data.array,
+            xr.core.indexing.NumpyIndexingAdapter,
+        )
+        np.testing.assert_allclose(arr1, pl_vals.astype(np.float32), atol=1e-2)
+    finally:
+        for ds in dss_cached:
+            ds.close()
+
+    dss_uncached = gribx.open_datasets(single_path, cache=False)
+    try:
+        assert len(dss_uncached) == 1
+        assert not _has_memory_cached_array(dss_uncached[0]["t"].variable._data)
+        np.testing.assert_allclose(dss_uncached[0]["t"].to_numpy(), pl_vals.astype(np.float32), atol=1e-2)
+    finally:
+        for ds in dss_uncached:
+            ds.close()
+
+    # 2. GribxBackendEntrypoint.open_groups_as_dict, gribx.open_datatree, xr.open_datatree
+    ep = GribxBackendEntrypoint()
+    groups_raw = ep.open_groups_as_dict(single_path, decode_cf=False, cache=False)
+    try:
+        child_raw = next(ds for k, ds in groups_raw.items() if k != "/" and "t" in ds.data_vars)
+        assert not np.issubdtype(child_raw["time"].dtype, np.datetime64)
+        assert not np.issubdtype(child_raw["step"].dtype, np.timedelta64)
+        assert not _has_memory_cached_array(child_raw["t"].variable._data)
+    finally:
+        for ds in groups_raw.values():
+            ds.close()
+
+    groups_cached = ep.open_groups_as_dict(single_path, decode_cf=True, cache=True)
+    try:
+        child_cached = next(ds for k, ds in groups_cached.items() if k != "/" and "t" in ds.data_vars)
+        assert np.issubdtype(child_cached["time"].dtype, np.datetime64)
+        assert isinstance(child_cached["t"].variable._data, xr.core.indexing.MemoryCachedArray)
+    finally:
+        for ds in groups_cached.values():
+            ds.close()
+
+    if hasattr(xr, "DataTree"):
+        for opener in (
+            lambda **kw: gribx.open_datatree(single_path, **kw),
+            lambda **kw: xr.open_datatree(single_path, engine="gribx", **kw),
+        ):
+            with opener(decode_cf=False, cache=False) as dt_raw:
+                child = next(c.dataset for c in dt_raw.children.values() if "t" in c.dataset.data_vars)
+                assert not np.issubdtype(child["time"].dtype, np.datetime64)
+                assert not np.issubdtype(child["step"].dtype, np.timedelta64)
+                assert not _has_memory_cached_array(child["t"].variable._data)
+
+            with opener(decode_cf=True, cache=True) as dt_cached:
+                child = next(c.dataset for c in dt_cached.children.values() if "t" in c.dataset.data_vars)
+                assert np.issubdtype(child["time"].dtype, np.datetime64)
+                assert np.issubdtype(child["step"].dtype, np.timedelta64)
+                assert _has_memory_cached_array(child["t"].variable._data)
+                np.testing.assert_allclose(child["t"].to_numpy(), pl_vals.astype(np.float32), atol=1e-2)
+
+    # 3. FieldList.to_xarray & FieldList.to_datasets: single-index fast path and multi-source fallback path
+    fl_single = gribx.open_fieldlist(single_path)
+    fl_multi = gribx.open_fieldlist([single_path, second_path])
+    for fl in (fl_single, fl_multi):
+        with fl.to_xarray(decode_cf=False, cache=False, cf_grid_mapping=True) as ds_raw:
+            assert not np.issubdtype(ds_raw["time"].dtype, np.datetime64)
+            assert not np.issubdtype(ds_raw["step"].dtype, np.timedelta64)
+            assert "crs" in ds_raw.data_vars
+            assert "crs" not in ds_raw.coords
+            assert not _has_memory_cached_array(ds_raw["t"].variable._data)
+
+        with fl.to_xarray(decode_cf=True, cache=True, cf_grid_mapping=True) as ds_cached:
+            assert np.issubdtype(ds_cached["time"].dtype, np.datetime64)
+            assert np.issubdtype(ds_cached["step"].dtype, np.timedelta64)
+            assert "crs" in ds_cached.coords
+            assert _has_memory_cached_array(ds_cached["t"].variable._data)
+
+        dss_fl_raw = fl.to_datasets(decode_cf=False, cache=False)
+        try:
+            ds_t = next(ds for ds in dss_fl_raw if "t" in ds.data_vars)
+            assert not np.issubdtype(ds_t["time"].dtype, np.datetime64)
+            assert not np.issubdtype(ds_t["step"].dtype, np.timedelta64)
+            assert not _has_memory_cached_array(ds_t["t"].variable._data)
+        finally:
+            for ds in dss_fl_raw:
+                ds.close()
+
+        dss_fl_cached = fl.to_datasets(decode_cf=True, cache=True)
+        try:
+            ds_t = next(ds for ds in dss_fl_cached if "t" in ds.data_vars)
+            assert np.issubdtype(ds_t["time"].dtype, np.datetime64)
+            assert np.issubdtype(ds_t["step"].dtype, np.timedelta64)
+            assert isinstance(ds_t["t"].variable._data, xr.core.indexing.MemoryCachedArray)
+        finally:
+            for ds in dss_fl_cached:
+                ds.close()
+
+    # 4. chunks with cache=None must not wrap chunked arrays in MemoryCachedArray
+    pytest.importorskip("dask")
+    dss_chunked = gribx.open_datasets(single_path, chunks="auto", cache=None)
+    try:
+        assert not _has_memory_cached_array(dss_chunked[0]["t"].variable._data)
+        assert dss_chunked[0]["t"].chunks is not None
+    finally:
+        for ds in dss_chunked:
+            ds.close()
+
+    with fl_single.to_xarray(chunks="auto", cache=None) as ds_fl_chunked:
+        assert not _has_memory_cached_array(ds_fl_chunked["t"].variable._data)
+        assert ds_fl_chunked["t"].chunks is not None
+
+    # 5. Unknown keyword arguments still raise TypeError across all callers
+    for bad_call in (
+        lambda: gribx.open_datasets(single_path, unknown_kwarg=True),
+        lambda: ep.open_groups_as_dict(single_path, unknown_kwarg=True),
+        lambda: fl_single.to_xarray(unknown_kwarg=True),
+        lambda: fl_single.to_datasets(unknown_kwarg=True),
+    ):
+        with pytest.raises(TypeError, match="unexpected keyword argument 'unknown_kwarg'"):
+            bad_call()
+    if hasattr(xr, "DataTree"):
+        with pytest.raises(TypeError, match="unexpected keyword argument 'unknown_kwarg'"):
+            gribx.open_datatree(single_path, unknown_kwarg=True)

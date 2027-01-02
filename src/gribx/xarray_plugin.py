@@ -922,7 +922,15 @@ def _decode_store_to_dataset(
     drop_variables: Iterable[str] | None = None,
     use_cftime: bool | None = None,
     decode_timedelta: bool | None = None,
+    decode_cf: bool | None = None,
+    cache: bool | None = None,
 ) -> xr.Dataset:
+    if decode_cf is False:
+        mask_and_scale = False
+        decode_times = False
+        concat_characters = False
+        decode_coords = False
+        decode_timedelta = False
     with xr.core.utils.close_on_error(store):
         vars_dict, attrs = store.load()
         encoding = store.get_encoding()
@@ -942,6 +950,10 @@ def _decode_store_to_dataset(
             coord_names.update(store._crs_coord_names)
         ds = xr.Dataset(vars_dict, attrs=attrs)
         ds = ds.set_coords(coord_names.intersection(vars_dict))
+        if cache is True:
+            for var in ds.variables.values():
+                if isinstance(var._data, xr.core.indexing.LazilyIndexedArray):
+                    var.data = xr.core.indexing.MemoryCachedArray(var._data)
         ds.set_close(store.close)
         ds.encoding = encoding
     return ds
@@ -1282,6 +1294,8 @@ _DECODE_PARAM_NAMES = frozenset(
         "drop_variables",
         "use_cftime",
         "decode_timedelta",
+        "decode_cf",
+        "cache",
     }
 )
 _BACKEND_KWARG_NAMES = frozenset(
