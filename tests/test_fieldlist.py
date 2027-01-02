@@ -1406,3 +1406,124 @@ print("FIELDLIST_LAZY_OK")
     )
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert "FIELDLIST_LAZY_OK" in proc.stdout
+
+
+def test_field_table_bounded_repr_to_string_and_edge_cases() -> None:
+    from gribx._repr import MAX_TABLE_ROWS, FieldTable
+
+    cols = ("shortName", "typeOfLevel", "level", "dataDate")
+    rows = [(f"p{i}", "isobaricInhPa", 100 + (i % 900), 20250101 + (i % 28)) for i in range(5000)]
+    tbl = FieldTable(cols, rows, title="gribx.FieldList.ls", badges=("5000 rows", "5000 total"))
+
+    # Programmatic access remains completely unclipped
+    assert len(tbl) == 5000
+    assert tbl.max_rows == MAX_TABLE_ROWS
+    assert tbl[0] == rows[0]
+    assert tbl[-1] == rows[-1]
+    assert len(tbl["shortName"]) == 5000
+    assert len(tbl[:3]) == 3
+    assert len(tbl.to_dict()["shortName"]) == 5000
+
+    # Bounded __repr__() and _repr_html_()
+    text_out = repr(tbl)
+    html_out = tbl._repr_html_()
+    uncapped_html = FieldTable(
+        cols,
+        rows,
+        title="gribx.FieldList.ls",
+        badges=("5000 rows", "5000 total"),
+        max_rows=None,
+    )._repr_html_()
+
+    omitted = 5000 - MAX_TABLE_ROWS
+    assert f"... ({omitted} rows omitted)" in text_out
+    assert f"... ({omitted} rows omitted)" in html_out
+    assert "p0" in text_out and "p4999" in text_out
+    assert "p2500" not in text_out
+    assert "<td>p0</td>" in html_out and "<td>p4999</td>" in html_out
+    assert "<td>p2500</td>" not in html_out
+    # 1 header <tr> + MAX_TABLE_ROWS data <tr> + 1 omission <tr>
+    assert html_out.count("<tr>") == MAX_TABLE_ROWS + 2
+    assert len(html_out.encode("utf-8")) < len(uncapped_html.encode("utf-8")) * 0.1
+
+    # to_string(max_rows=None) returns all rows with aligned headers
+    full_text = tbl.to_string(max_rows=None)
+    assert "omitted" not in full_text
+    assert "p0" in full_text and "p2500" in full_text and "p4999" in full_text
+    full_lines = full_text.splitlines()
+    header_idx = next(
+        i
+        for i, line in enumerate(full_lines)
+        if line.startswith("    ") and "shortName" in line and "dataDate" in line
+    )
+    assert set(full_lines[header_idx + 1].strip().replace(" ", "")) == {"-"}
+    # 5000 data lines after header + separator
+    assert len(full_lines) - (header_idx + 2) == 5000
+
+    # to_string(max_rows=10) bounds to 10 preview rows (5 head + 5 tail)
+    bounded_text = tbl.to_string(max_rows=10)
+    assert "... (4990 rows omitted)" in bounded_text
+    assert "p4 " in bounded_text and "p5 " not in bounded_text
+    assert "p4995" in bounded_text and "p4994" not in bounded_text
+    bounded_lines = bounded_text.splitlines()
+    b_header_idx = next(
+        i
+        for i, line in enumerate(bounded_lines)
+        if line.startswith("    ") and "shortName" in line and "dataDate" in line
+    )
+    # 5 head + 1 omission + 5 tail = 11 lines after header + separator
+    assert len(bounded_lines) - (b_header_idx + 2) == 11
+
+    # Combined display cap and subsetted total notice
+    subset_tbl = FieldTable(cols, rows[:200], total=5000, max_rows=10)
+    subset_text = repr(subset_tbl)
+    subset_html = subset_tbl._repr_html_()
+    assert "... (190 rows omitted)" in subset_text
+    assert "... (4800 more)" in subset_text
+    assert "... (190 rows omitted)" in subset_html
+    assert "... (4800 more)" in subset_html
+
+    # Edge cases: max_rows=0, max_rows=1, invalid max_rows
+    zero_cap = FieldTable(cols, rows[:5], max_rows=0)
+    assert "... (5 rows omitted)" in repr(zero_cap)
+    assert "... (5 rows omitted)" in zero_cap._repr_html_()
+    assert "p0" not in repr(zero_cap)
+
+    one_cap = FieldTable(cols, rows[:2], max_rows=1)
+    assert "... (1 row omitted)" in repr(one_cap)
+    assert "p0" in repr(one_cap) and "p1" not in repr(one_cap)
+
+    for bad_limit in (-1, -100):
+        with pytest.raises(ValueError):
+            FieldTable(cols, rows[:2], max_rows=bad_limit)
+        with pytest.raises(ValueError):
+            tbl.to_string(max_rows=bad_limit)
+    for bad_type in (True, 1.5, "10"):
+        with pytest.raises(TypeError):
+            FieldTable(cols, rows[:2], max_rows=bad_type)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            tbl.to_string(max_rows=bad_type)  # type: ignore[arg-type]
+
+    # Zero-column table (both capped and uncapped) and empty table
+    zero_col = FieldTable((), [(), (), ()], total=5, max_rows=2)
+    zero_col_text = repr(zero_col)
+    zero_col_html = zero_col._repr_html_()
+    assert "... (1 row omitted)" in zero_col_text
+    assert "... (2 more)" in zero_col_text
+    assert "colspan='1'" in zero_col_html
+    assert "... (1 row omitted)" in zero_col_html
+    assert "... (2 more)" in zero_col_html
+
+    empty_tbl = FieldTable(cols, (), empty_note="(no entries)")
+    assert "(no entries)" in repr(empty_tbl)
+    assert "(no entries)" in empty_tbl._repr_html_()
+
+    # HTML escaping preserved under capping
+    xss_rows = [(f"<script>{i}</script>", f"val&{i}") for i in range(10)]
+    xss_tbl = FieldTable(("col<a>", "col&b"), xss_rows, max_rows=4)
+    xss_html = xss_tbl._repr_html_()
+    assert "<script>" not in xss_html
+    assert "&lt;script&gt;0&lt;/script&gt;" in xss_html
+    assert "&lt;script&gt;9&lt;/script&gt;" in xss_html
+    assert "&lt;a&gt;" in xss_html
+    assert "... (6 rows omitted)" in xss_html

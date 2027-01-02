@@ -161,3 +161,69 @@ def test_repr_html_contrast_tokens_and_scroll_wrapper() -> None:
         "<div class='gx-table-wrap' tabindex='0' role='region' aria-label='Messages (2)'>"
         "<table class='gx-table'><thead><tr><th scope='col'>shortName</th><th scope='col'>level</th></tr></thead>"
     ) in html_out
+
+
+def _assert_columns_aligned(table_lines: list[str], expected_headers: tuple[str, ...]) -> None:
+    """Assert that header, dash separator, and all data rows start every column at the same offsets."""
+    assert len(table_lines) >= 3
+    header_line = table_lines[0]
+    sep_line = table_lines[1]
+    offsets = [header_line.index(h) for h in expected_headers]
+    assert offsets == sorted(offsets)
+    # Separator line has dashes starting at every column offset
+    for col_start in offsets:
+        assert sep_line[col_start] == "-"
+    # Every data row has non-space content starting at each column offset
+    for data_line in table_lines[2:]:
+        for col_start in offsets:
+            assert col_start < len(data_line), f"Line too short for column offset {col_start}: {data_line!r}"
+            assert data_line[col_start] != " ", (
+                f"Misaligned column at offset {col_start} in line: {data_line!r}"
+            )
+
+
+def test_plain_text_table_headers_and_column_alignment(tmp_path: Path) -> None:
+    from gribx._repr import FieldTable
+
+    # 3-row FieldTable
+    tbl = FieldTable(
+        ("shortName", "typeOfLevel", "level"),
+        [
+            ("2t", "surface", 0),
+            ("t", "isobaricInhPa", 500),
+            ("gh", "isobaricInhPa", 1000),
+        ],
+        title="gribx.FieldTable",
+    )
+    tbl_lines = repr(tbl).splitlines()
+    hdr_idx = next(
+        i
+        for i, line in enumerate(tbl_lines)
+        if line.startswith("    ") and "shortName" in line and "level" in line
+    )
+    _assert_columns_aligned(tbl_lines[hdr_idx : hdr_idx + 5], ("shortName", "typeOfLevel", "level"))
+
+    # FieldList repr
+    grib_path = tmp_path / "aligned.grib2"
+    _write_sample_grib2(grib_path, count=3)
+    fl = gribx.open_fieldlist(str(grib_path))
+    fl_lines = repr(fl).splitlines()
+    fl_hdr_idx = next(
+        i
+        for i, line in enumerate(fl_lines)
+        if line.startswith("    ") and "shortName" in line and "gridType" in line
+    )
+    _assert_columns_aligned(
+        fl_lines[fl_hdr_idx : fl_hdr_idx + 5],
+        ("#", "shortName", "typeOfLevel", "level", "dataDate", "endStep", "gridType"),
+    )
+
+    # GribCatalog repr key-value alignment
+    db_path = tmp_path / "aligned.sqlite"
+    cat = gribx.GribCatalog.build([str(grib_path)], str(db_path))
+    try:
+        cat_lines = [line for line in repr(cat).splitlines() if " : " in line]
+        colon_positions = {line.index(" : ") for line in cat_lines}
+        assert len(colon_positions) == 1
+    finally:
+        cat.close()
