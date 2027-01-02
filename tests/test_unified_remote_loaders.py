@@ -332,9 +332,72 @@ def test_open_datasets_and_datatree_remote_http_lazy_and_refcounted_close() -> N
             dt_grp.dataset["t"].sel(isobaricInhPa=500).to_numpy(), expected["t_500"], atol=1e-1
         )
         dt_grp.close()
+
+        # xr.open_dataset and gribx.open_dataset with group=... over remote HTTP
+        ds_xr_grp = xr.open_dataset(
+            url,
+            engine="gribx",
+            group="isobaricInhPa",
+            backend_kwargs={"index_url": idx_url, "header_probe": False},
+        )
+        np.testing.assert_allclose(
+            ds_xr_grp["t"].sel(isobaricInhPa=500).to_numpy(), expected["t_500"], atol=1e-1
+        )
+        ds_xr_grp.close()
+
+        ds_top_grp = gribx.open_dataset(url, group="/surface", header_probe=True)
+        np.testing.assert_allclose(ds_top_grp["sp"].to_numpy(), expected["sp_0"], atol=1e-1)
+        ds_top_grp.close()
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_open_dataset_group_closes_unselected_and_keeps_selected_readable_until_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    blob, sidecar, expected = _build_multi_hypercube_blob()
+    closed_indices: list[gribx_remote.RemoteGribIndex] = []
+    orig_close = gribx_remote.RemoteGribIndex.close
+
+    def _tracked_close(self: gribx_remote.RemoteGribIndex) -> None:
+        if self._source is not None:
+            closed_indices.append(self)
+        orig_close(self)
+
+    monkeypatch.setattr(gribx_remote.RemoteGribIndex, "close", _tracked_close)
+
+    # Single non-root group: unselected group closes immediately, selected stays readable until ds.close()
+    of = _FakeFsspecOpenFile(blob, path="bucket/multi.grib2", sidecar=sidecar.encode("utf-8"))
+    ds = gribx.open_dataset(of, group="surface")
+    assert len(closed_indices) == 0
+    assert sum(e - s for _, s, e in of.fs.cat_file_calls) < len(blob)
+
+    vals = ds["sp"].to_numpy()
+    np.testing.assert_allclose(vals, expected["sp_0"], atol=1e-1)
+    assert len(closed_indices) == 0
+
+    ds.close()
+    assert len(closed_indices) == 1
+
+    # Root group ("/" and "") closes all child datasets and the shared RemoteGribIndex immediately
+    of_root = _FakeFsspecOpenFile(blob, path="bucket/multi.grib2", sidecar=sidecar.encode("utf-8"))
+    ds_root = xr.open_dataset(of_root, engine="gribx", group="/")
+    assert len(ds_root.data_vars) == 0
+    assert len(closed_indices) == 2
+    ds_root.close()
+
+    of_empty = _FakeFsspecOpenFile(blob, path="bucket/multi.grib2", sidecar=sidecar.encode("utf-8"))
+    ds_empty = gribx.open_dataset(of_empty, group="")
+    assert len(ds_empty.data_vars) == 0
+    assert len(closed_indices) == 3
+    ds_empty.close()
+
+    # Nonexistent group closes owned RemoteGribIndex before raising KeyError
+    of_bad = _FakeFsspecOpenFile(blob, path="bucket/multi.grib2", sidecar=sidecar.encode("utf-8"))
+    with pytest.raises(KeyError, match="nonexistent"):
+        xr.open_dataset(of_bad, engine="gribx", group="nonexistent")
+    assert len(closed_indices) == 4
 
 
 def test_open_datatree_group_closes_unselected_and_keeps_selected_readable_until_close(
