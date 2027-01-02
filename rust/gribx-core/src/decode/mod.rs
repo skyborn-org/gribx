@@ -14,9 +14,9 @@ pub mod second_order;
 pub mod spectral;
 
 pub use compact::{
-    decode_grib_ranges_arrow, decode_grib_ranges_compact, decode_submessage_arrow,
-    decode_submessage_compact, msb_bitmap_to_lsb, ArrowDecodeResult, CompactDecodeResult,
-    CompactDtype, CompactValues,
+    decode_grib_ranges_arrow, decode_grib_ranges_arrow_batch, decode_grib_ranges_compact,
+    decode_submessage_arrow, decode_submessage_arrow_batch, decode_submessage_compact,
+    msb_bitmap_to_lsb, ArrowDecodeResult, CompactDecodeResult, CompactDtype, CompactValues,
 };
 
 pub use jump::{

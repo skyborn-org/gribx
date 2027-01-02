@@ -228,15 +228,15 @@ fn build_worker_ranges(n_items: usize, n_workers: usize) -> Vec<WorkerRange> {
 #[inline(never)]
 fn drain_worker_slot(
     slot: &WorkerRange,
-    stop: Option<&AtomicBool>,
+    first_err_idx: Option<&AtomicUsize>,
     local_chunk: usize,
     steal_only: bool,
     work: &mut dyn FnMut(usize, usize) -> bool,
 ) -> bool {
     let mut cur = slot.cur.load(Ordering::Relaxed);
     while cur < slot.end {
-        if let Some(flag) = stop {
-            if flag.load(Ordering::Relaxed) {
+        if let Some(limit) = first_err_idx {
+            if cur >= limit.load(Ordering::Relaxed) {
                 return false;
             }
         }
@@ -275,7 +275,7 @@ fn drain_worker_slot(
 fn claim_stealing_loop(
     ranges: &[WorkerRange],
     wid: usize,
-    stop: Option<&AtomicBool>,
+    first_err_idx: Option<&AtomicUsize>,
     local_chunk: usize,
     work: &mut dyn FnMut(usize, usize) -> bool,
 ) {
@@ -283,23 +283,16 @@ fn claim_stealing_loop(
     if n_workers == 0 {
         return;
     }
-    if wid < n_workers && !drain_worker_slot(&ranges[wid], stop, local_chunk, false, work) {
-        return;
+    if wid < n_workers {
+        let _ = drain_worker_slot(&ranges[wid], first_err_idx, local_chunk, false, work);
     }
     let start_victim = wid.wrapping_mul(7) % n_workers;
     for offset in 0..n_workers {
-        if let Some(flag) = stop {
-            if flag.load(Ordering::Relaxed) {
-                return;
-            }
-        }
         let victim = (start_victim + offset) % n_workers;
         if victim == wid {
             continue;
         }
-        if !drain_worker_slot(&ranges[victim], stop, local_chunk, true, work) {
-            return;
-        }
+        let _ = drain_worker_slot(&ranges[victim], first_err_idx, local_chunk, true, work);
     }
 }
 
@@ -329,43 +322,44 @@ fn par_split_range_dyn(
     start: usize,
     end: usize,
     leaf: usize,
-    stop: Option<&AtomicBool>,
-    worker_range: &(dyn Fn(usize, usize) -> bool + Sync),
+    first_err_idx: Option<&AtomicUsize>,
+    worker_range: &(dyn Fn(usize, usize) -> Option<usize> + Sync),
 ) {
-    if let Some(flag) = stop {
-        if flag.load(Ordering::Relaxed) {
+    if let Some(limit) = first_err_idx {
+        if start >= limit.load(Ordering::Relaxed) {
             return;
         }
     }
     let len = end - start;
     if len <= leaf {
-        if !worker_range(start, end) {
-            if let Some(flag) = stop {
-                flag.store(true, Ordering::Relaxed);
+        if let Some(err_idx) = worker_range(start, end) {
+            if let Some(limit) = first_err_idx {
+                limit.fetch_min(err_idx, Ordering::Relaxed);
             }
         }
         return;
     }
     let mid = start + len / 2;
-    let mut left = || par_split_range_dyn(start, mid, leaf, stop, worker_range);
-    let mut right = || par_split_range_dyn(mid, end, leaf, stop, worker_range);
+    let mut left = || par_split_range_dyn(start, mid, leaf, first_err_idx, worker_range);
+    let mut right = || par_split_range_dyn(mid, end, leaf, first_err_idx, worker_range);
     join_dyn(&mut left, &mut right);
 }
 
 /// Execute `worker_range(start, end)` across recursive Rayon work-stealing ranges of `0..n_items`,
-/// short-circuiting early if any worker returns `false`.
+/// short-circuiting indices above the lowest observed error index while guaranteeing all lower
+/// indices are still checked for deterministic first-error reporting.
 #[inline(never)]
 pub(crate) fn par_try_run_workers(
     n_items: usize,
     chunk: usize,
-    worker_range: &(dyn Fn(usize, usize) -> bool + Sync),
+    worker_range: &(dyn Fn(usize, usize) -> Option<usize> + Sync),
 ) {
     if n_items == 0 {
         return;
     }
     let leaf = chunk.clamp(1, n_items);
-    let stop = AtomicBool::new(false);
-    par_split_range_dyn(0, n_items, leaf, Some(&stop), worker_range);
+    let first_err_idx = AtomicUsize::new(usize::MAX);
+    par_split_range_dyn(0, n_items, leaf, Some(&first_err_idx), worker_range);
 }
 
 struct SlotBuffer<T> {
@@ -520,12 +514,12 @@ where
     }
     if std::mem::size_of::<S>() == 0 {
         let leaf = chunk.clamp(1, n_items);
-        let worker_range = |start: usize, end: usize| -> bool {
+        let worker_range = |start: usize, end: usize| -> Option<usize> {
             let mut scratch = init();
             for idx in start..end {
                 f(&mut scratch, idx);
             }
-            true
+            None
         };
         par_split_range_dyn(0, n_items, leaf, None, &worker_range);
         return;
@@ -565,15 +559,15 @@ where
     }
     if std::mem::size_of::<S>() == 0 {
         let err_slot: Mutex<Option<(usize, E)>> = Mutex::new(None);
-        let worker_range = |start: usize, end: usize| -> bool {
+        let worker_range = |start: usize, end: usize| -> Option<usize> {
             let mut scratch = init();
             for idx in start..end {
                 if let Err(err) = f(&mut scratch, idx) {
                     record_first_error(&err_slot, idx, err);
-                    return false;
+                    return Some(idx);
                 }
             }
-            true
+            None
         };
         par_try_run_workers(n_items, chunk, &worker_range);
         return match take_first_error(err_slot) {
@@ -583,21 +577,30 @@ where
     }
     let (local_chunk, n_workers) = resolve_chunk_and_workers(n_items, chunk);
     let ranges = build_worker_ranges(n_items, n_workers);
-    let stop = AtomicBool::new(false);
+    let first_err_idx = AtomicUsize::new(usize::MAX);
     let err_slot: Mutex<Option<(usize, E)>> = Mutex::new(None);
     let run_worker = |wid: usize| {
         let mut scratch = init();
         let mut step_fn = |start: usize, end: usize| -> bool {
             for idx in start..end {
+                if idx >= first_err_idx.load(Ordering::Relaxed) {
+                    return false;
+                }
                 if let Err(err) = f(&mut scratch, idx) {
                     record_first_error(&err_slot, idx, err);
-                    stop.store(true, Ordering::Relaxed);
+                    first_err_idx.fetch_min(idx, Ordering::Relaxed);
                     return false;
                 }
             }
             true
         };
-        claim_stealing_loop(&ranges, wid, Some(&stop), local_chunk, &mut step_fn);
+        claim_stealing_loop(
+            &ranges,
+            wid,
+            Some(&first_err_idx),
+            local_chunk,
+            &mut step_fn,
+        );
     };
     par_run_workers(n_workers, &run_worker);
     match take_first_error(err_slot) {
@@ -701,7 +704,7 @@ where
     }
     let ptr = SendSlicePtr::new(slice);
     let err_slot: Mutex<Option<(usize, E)>> = Mutex::new(None);
-    let worker_range = |start: usize, end: usize| -> bool {
+    let worker_range = |start: usize, end: usize| -> Option<usize> {
         for idx in start..end {
             let s = offsets[idx];
             let e = offsets[idx + 1];
@@ -711,10 +714,10 @@ where
             let sub = unsafe { ptr.subslice_mut(s, len) };
             if let Err(err) = f(idx, sub) {
                 record_first_error(&err_slot, idx, err);
-                return false;
+                return Some(idx);
             }
         }
-        true
+        None
     };
     par_try_run_workers(n_items, chunk, &worker_range);
     match take_first_error(err_slot) {

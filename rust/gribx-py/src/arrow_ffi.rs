@@ -16,7 +16,8 @@ use pyo3::types::{PyCapsule, PyDict};
 use gribx_core::decode::scanning::alt_row_scan_dims;
 use gribx_core::header::format_step_range;
 use gribx_core::{
-    build_grid_coordinates, build_jump_plan, decode_grib_ranges_arrow, decode_submessage_arrow,
+    build_grid_coordinates, build_jump_plan, decode_grib_ranges_arrow,
+    decode_grib_ranges_arrow_batch, decode_submessage_arrow, decode_submessage_arrow_batch,
     ArrowDecodeResult, CompactDtype, CompactValues, DecodeError, DecodeOptions, GribFile,
     GridCoordinates, JumpPlan, RangeSpec, SubmessageMeta,
 };
@@ -1608,26 +1609,21 @@ impl ArrowStreamPrivateData {
                 }
 
                 // Multi-message concatenated batch (batch_size > 1)
-                let mut decoded_items: Vec<(usize, ArrowDecodeResult)> =
-                    Vec::with_capacity(batch_len);
+                let batch_msgs = &self.msg_indices[start..end];
+                let decoded_results = decode_submessage_arrow_batch(
+                    &self.file,
+                    &self.metas,
+                    self.orig_indices.as_deref(),
+                    batch_msgs,
+                    opts,
+                    self.dtype,
+                )
+                .map_err(|e| e.to_string())?;
                 let mut total_rows = 0usize;
-                for i in start..end {
-                    let msg_idx = self.msg_indices[i];
-                    let file_idx = self.resolve_file_idx(msg_idx);
-                    self.file.prefetch_submessage_index(file_idx);
-                    let sub = &self.file.submessages()[file_idx];
-                    let res = decode_submessage_arrow(
-                        self.file.submessage_bytes(file_idx),
-                        sub,
-                        &self.metas[msg_idx].grid,
-                        opts,
-                        self.dtype,
-                    )
-                    .map_err(|e| e.to_string())?;
+                for res in &decoded_results {
                     total_rows = total_rows
                         .checked_add(res.n_total)
                         .ok_or_else(|| "RecordBatch row count overflow".to_string())?;
-                    decoded_items.push((msg_idx, res));
                 }
 
                 let mut msg_col = Vec::with_capacity(total_rows);
@@ -1640,11 +1636,11 @@ impl ArrowStreamPrivateData {
                 } else {
                     None
                 };
-                let mut meta_runs: Vec<(usize, usize)> = Vec::with_capacity(decoded_items.len());
+                let mut meta_runs: Vec<(usize, usize)> = Vec::with_capacity(batch_msgs.len());
                 let mut validity = ValidityBuilder::new(total_rows);
                 let mut values = ValuesBuf::with_capacity(self.dtype, total_rows);
 
-                for (msg_idx, res) in decoded_items {
+                for (&msg_idx, res) in batch_msgs.iter().zip(decoded_results) {
                     let n = res.n_total;
                     msg_col.resize(msg_col.len() + n, msg_idx as i64);
                     pt_col.extend((0..n).map(|i| i as i64));
@@ -1707,8 +1703,22 @@ impl ArrowStreamPrivateData {
                 let mut values = ValuesBuf::with_capacity(self.dtype, total_rows);
                 let mut validity = ValidityBuilder::new(total_rows);
 
-                for i in start..end {
-                    let msg_idx = self.msg_indices[i];
+                let mut append_decoded = |msg_idx: usize, res: ArrowDecodeResult| {
+                    msg_col.resize(msg_col.len() + n_pts, msg_idx as i64);
+                    pt_col.extend(flat_indices.iter().map(|&p| p as i64));
+                    if let (Some((lat_col, lon_col)), Some(lats), Some(lons)) =
+                        (coords.as_mut(), latitudes.as_ref(), longitudes.as_ref())
+                    {
+                        lat_col.extend_from_slice(lats);
+                        lon_col.extend_from_slice(lons);
+                    }
+                    meta_runs.push((msg_idx, n_pts));
+                    values.gather_from_compact(&res.values, gather_map);
+                    validity.push_gathered_bitmap(res.validity_bitmap.as_deref(), gather_map);
+                };
+
+                if batch_len == 1 {
+                    let msg_idx = self.msg_indices[start];
                     let file_idx = self.resolve_file_idx(msg_idx);
                     let jump_plan = self.get_or_build_plan(msg_idx).map_err(|e| e.to_string())?;
                     let sub = &self.file.submessages()[file_idx];
@@ -1722,18 +1732,23 @@ impl ArrowStreamPrivateData {
                         self.dtype,
                     )
                     .map_err(|e| e.to_string())?;
-
-                    msg_col.resize(msg_col.len() + n_pts, msg_idx as i64);
-                    pt_col.extend(flat_indices.iter().map(|&p| p as i64));
-                    if let (Some((lat_col, lon_col)), Some(lats), Some(lons)) =
-                        (coords.as_mut(), latitudes.as_ref(), longitudes.as_ref())
-                    {
-                        lat_col.extend_from_slice(lats);
-                        lon_col.extend_from_slice(lons);
+                    append_decoded(msg_idx, res);
+                } else {
+                    let batch_msgs = &self.msg_indices[start..end];
+                    let decoded_results = decode_grib_ranges_arrow_batch(
+                        &self.file,
+                        &self.metas,
+                        self.orig_indices.as_deref(),
+                        &self.jump_plans,
+                        batch_msgs,
+                        opts,
+                        ranges,
+                        self.dtype,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    for (&msg_idx, res) in batch_msgs.iter().zip(decoded_results) {
+                        append_decoded(msg_idx, res);
                     }
-                    meta_runs.push((msg_idx, n_pts));
-                    values.gather_from_compact(&res.values, gather_map);
-                    validity.push_gathered_bitmap(res.validity_bitmap.as_deref(), gather_map);
                 }
 
                 let (bmp, total_nulls) = validity.finish();
