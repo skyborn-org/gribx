@@ -8,6 +8,7 @@ import io
 import math
 import os
 import re
+import string
 import struct
 import tempfile
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -588,14 +589,107 @@ def _is_rust_compiled_key(raw_key: str) -> bool:
     return base in _RUST_COMPILED_FILTER_KEYS
 
 
+_FORMATTER = string.Formatter()
+_RemappingTokens = tuple[tuple[str, str | None, str | None, str | None], ...]
+_RemappingTemplate = tuple[_RemappingTokens, tuple[str, ...]]
+
+
+def _parse_remapping(
+    remapping: Mapping[str, str] | None,
+) -> dict[str, _RemappingTemplate]:
+    """Validate and parse ``{virtual_key: template}`` remapping definitions."""
+    if remapping is None:
+        return {}
+    if not isinstance(remapping, Mapping):
+        raise TypeError(f"remapping must be a mapping of str to str, got {type(remapping).__name__}")
+    parsed: dict[str, _RemappingTemplate] = {}
+    for virtual_key, template in remapping.items():
+        if not isinstance(virtual_key, str):
+            raise TypeError(f"remapping key must be str, got {type(virtual_key).__name__}")
+        if not isinstance(template, str):
+            raise TypeError(
+                f"remapping template for {virtual_key!r} must be str, got {type(template).__name__}"
+            )
+        tokens: list[tuple[str, str | None, str | None, str | None]] = []
+        src_keys: list[str] = []
+        seen: set[str] = set()
+        for literal_text, field_name, format_spec, conversion in _FORMATTER.parse(template):
+            if field_name is not None:
+                if not field_name or field_name.isdigit():
+                    raise ValueError(
+                        f"remapping template for {virtual_key!r} must use named placeholders, "
+                        f"got {template!r}"
+                    )
+                if conversion not in (None, "s", "r", "a"):
+                    raise ValueError(
+                        f"unsupported conversion {conversion!r} in remapping template {template!r}"
+                    )
+                if format_spec and any(fn is not None for _, fn, _, _ in _FORMATTER.parse(format_spec)):
+                    raise ValueError(
+                        f"nested replacement fields in format spec are not supported: {template!r}"
+                    )
+                if field_name not in seen:
+                    seen.add(field_name)
+                    src_keys.append(field_name)
+            tokens.append((literal_text, field_name, format_spec, conversion))
+        parsed[virtual_key] = (tuple(tokens), tuple(src_keys))
+    return parsed
+
+
+def _format_remapping_template(
+    tokens: _RemappingTokens,
+    values: Mapping[str, Any],
+) -> str | None:
+    """Evaluate a parsed remapping template from ``values`` without attribute traversal."""
+    parts: list[str] = []
+    for literal_text, field_name, format_spec, conversion in tokens:
+        if literal_text:
+            parts.append(literal_text)
+        if field_name is None:
+            continue
+        val = values.get(field_name, _MISSING)
+        if val is _MISSING or val is None or val == "undef":
+            return None
+        if conversion == "s":
+            val = str(val)
+        elif conversion == "r":
+            val = repr(val)
+        elif conversion == "a":
+            val = ascii(val)
+        parts.append(format(val, format_spec or ""))
+    return "".join(parts)
+
+
+def _expand_remapped_keys(
+    keys: Sequence[str],
+    parsed_remapping: Mapping[str, _RemappingTemplate],
+) -> tuple[list[str], dict[str, int]]:
+    """Expand raw and remapped keys into a deduplicated list of source keys and their positions."""
+    expanded: list[str] = []
+    pos: dict[str, int] = {}
+    for k in keys:
+        remap_entry = parsed_remapping.get(k)
+        if remap_entry is not None:
+            for sk in remap_entry[1]:
+                if sk not in pos:
+                    pos[sk] = len(expanded)
+                    expanded.append(sk)
+        elif k not in pos:
+            pos[k] = len(expanded)
+            expanded.append(k)
+    return expanded, pos
+
+
 def _split_filters_for_rust(
     filters: Mapping[str, Any],
+    *,
+    remapped_keys: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Split filters into Rust-pushdownable scalar/choice clauses and Python-only clauses."""
     rust_filters: dict[str, Any] = {}
     py_filters: dict[str, Any] = {}
     for key, val in filters.items():
-        if not _is_rust_compiled_key(key):
+        if (remapped_keys is not None and key in remapped_keys) or not _is_rust_compiled_key(key):
             py_filters[key] = val
             continue
         if _is_rust_filter_scalar(val):
@@ -667,8 +761,25 @@ def _compile_field_filter(
     expected: Any,
     *,
     catalog: bool = False,
+    remapping: Mapping[str, _RemappingTemplate] | None = None,
 ) -> Callable[[Mapping[str, Any]], bool]:
     """Compile a metadata predicate once for fast evaluation across ``FieldList`` entries."""
+    if remapping is not None and key in remapping:
+        tokens, src_keys = remapping[key]
+        if catalog:
+
+            def _match_remapped_catalog(meta: Mapping[str, Any]) -> bool:
+                vals = {sk: _resolve_catalog_meta_key(meta, sk, default=None) for sk in src_keys}
+                return _matches_predicate(_format_remapping_template(tokens, vals), expected)
+
+            return _match_remapped_catalog
+
+        def _match_remapped(meta: Mapping[str, Any]) -> bool:
+            vals = {sk: _resolve_meta_key_aliased(meta, sk) for sk in src_keys}
+            return _matches_predicate(_format_remapping_template(tokens, vals), expected)
+
+        return _match_remapped
+
     from .filter import _compile_mars_matcher
 
     base, _, cast_name = key.partition(":")
@@ -736,9 +847,10 @@ def _compile_field_filters(
     items: Iterable[tuple[str, Any]],
     *,
     catalog: bool,
+    remapping: Mapping[str, _RemappingTemplate] | None = None,
 ) -> Callable[[Mapping[str, Any]], bool]:
     """Compile a sequence of ``(key, expected)`` filters into one predicate."""
-    preds = tuple(_compile_field_filter(k, v, catalog=catalog) for k, v in items)
+    preds = tuple(_compile_field_filter(k, v, catalog=catalog, remapping=remapping) for k, v in items)
     if len(preds) == 1:
         return preds[0]
     if len(preds) == 2:
@@ -1755,9 +1867,12 @@ class FieldList(Sequence[Field]):
     def sel(
         self,
         filter_by_keys: Mapping[str, Any] | None = None,
+        *,
+        remapping: Mapping[str, str] | None = None,
         **filters: Any,
     ) -> FieldList:
         """Return a lazy subset matching metadata ``filters`` without decoding payloads."""
+        parsed_remapping = _parse_remapping(remapping)
         merged: dict[str, Any] = {}
         if filter_by_keys is not None:
             merged.update(filter_by_keys)
@@ -1765,9 +1880,11 @@ class FieldList(Sequence[Field]):
         if not merged or not self._entries:
             return FieldList._from_parts(self._sources, self._entries)
 
-        rust_filters, py_filters = _split_filters_for_rust(merged)
+        rust_filters, py_filters = _split_filters_for_rust(merged, remapped_keys=parsed_remapping)
         py_keys = list(py_filters.keys())
         py_preds = list(py_filters.values())
+        has_active_remapping = bool(parsed_remapping) and any(k in parsed_remapping for k in py_keys)
+        index_keys = _expand_remapped_keys(py_keys, parsed_remapping)[0] if has_active_remapping else py_keys
 
         matched_by_src: dict[int, set[int] | None] = {}
         src_positions = (0,) if len(self._sources) == 1 else {s for s, _ in self._entries}
@@ -1782,11 +1899,29 @@ class FieldList(Sequence[Field]):
                 continue
 
             if py_keys:
-                groups = build_fn(py_keys, rust_filters or None)
+                groups = build_fn(index_keys, rust_filters or None)
                 if groups is None:
                     matched_by_src[src_pos] = None
-                else:
+                elif has_active_remapping:
                     allowed: set[int] = set()
+                    py_items = list(zip(py_keys, py_preds))
+                    for hdr_tuple, msg_ids in groups:
+                        row_map = {
+                            sk: (None if val == "undef" else val) for sk, val in zip(index_keys, hdr_tuple)
+                        }
+                        if all(
+                            _matches_predicate(
+                                _format_remapping_template(parsed_remapping[k][0], row_map)
+                                if k in parsed_remapping
+                                else row_map[k],
+                                pred,
+                            )
+                            for k, pred in py_items
+                        ):
+                            allowed.update(msg_ids)
+                    matched_by_src[src_pos] = allowed
+                else:
+                    allowed = set()
                     for hdr_tuple, msg_ids in groups:
                         if all(
                             _matches_predicate(None if val == "undef" else val, pred)
@@ -1810,7 +1945,11 @@ class FieldList(Sequence[Field]):
             else:
                 src0 = self._sources[0]
                 meta_one = src0.meta_one
-                pred_fn = _compile_field_filters(merged.items(), catalog=src0.is_catalog_lazy)
+                pred_fn = _compile_field_filters(
+                    merged.items(),
+                    catalog=src0.is_catalog_lazy,
+                    remapping=parsed_remapping,
+                )
                 filtered = [entry for entry in self._entries if pred_fn(meta_one(entry[1]))]
         else:
             merged_items = list(merged.items())
@@ -1825,12 +1964,20 @@ class FieldList(Sequence[Field]):
                     meta = src.meta_one(msg_idx)
                     if src.is_catalog_lazy:
                         if cat_pred is None:
-                            cat_pred = _compile_field_filters(merged_items, catalog=True)
+                            cat_pred = _compile_field_filters(
+                                merged_items,
+                                catalog=True,
+                                remapping=parsed_remapping,
+                            )
                         if cat_pred(meta):
                             filtered.append(entry)
                     else:
                         if std_pred is None:
-                            std_pred = _compile_field_filters(merged_items, catalog=False)
+                            std_pred = _compile_field_filters(
+                                merged_items,
+                                catalog=False,
+                                remapping=parsed_remapping,
+                            )
                         if std_pred(meta):
                             filtered.append(entry)
                 elif msg_idx in matched_set:
@@ -1891,9 +2038,11 @@ class FieldList(Sequence[Field]):
         self,
         *keys: str | Sequence[str] | Mapping[str, Any],
         ascending: bool | Sequence[bool] = True,
+        remapping: Mapping[str, str] | None = None,
         **kwargs: Any,
     ) -> FieldList:
         """Return a lazily reordered ``FieldList`` sorted by metadata keys, directions, or value lists."""
+        parsed_remapping = _parse_remapping(remapping)
         key_list: list[str] = []
         asc_list: list[bool] = []
         rank_list: list[dict[Any, int] | None] = []
@@ -1932,7 +2081,27 @@ class FieldList(Sequence[Field]):
         if not self._entries:
             return FieldList()
 
-        rows = self._eval_keys_per_entry(key_list, default=None)
+        has_active_remapping = bool(parsed_remapping) and any(k in parsed_remapping for k in key_list)
+        if not has_active_remapping:
+            rows = self._eval_keys_per_entry(key_list, default=None)
+        else:
+            eval_keys, eval_pos = _expand_remapped_keys(key_list, parsed_remapping)
+            raw_rows = (
+                self._eval_keys_per_entry(eval_keys, default=None)
+                if eval_keys
+                else [() for _ in self._entries]
+            )
+            rows = []
+            for raw_row in raw_rows:
+                row_map = dict(zip(eval_keys, raw_row))
+                rows.append(
+                    tuple(
+                        _format_remapping_template(parsed_remapping[k][0], row_map)
+                        if k in parsed_remapping
+                        else raw_row[eval_pos[k]]
+                        for k in key_list
+                    )
+                )
         order = list(range(len(self._entries)))
         # Multi-pass stable sort from least-significant key to most-significant key.
         for col_idx in range(len(key_list) - 1, -1, -1):
