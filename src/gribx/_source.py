@@ -5,10 +5,13 @@ from __future__ import annotations
 import io
 import os
 import re
-from collections.abc import Sequence
+import sys
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
 from . import GribIndex
+
+_RAW_BUFFER_TYPES = (bytes, bytearray, memoryview)
 
 _REMOTE_URL_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]+://")
 _CHAINED_REMOTE_URL_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]+::[A-Za-z][A-Za-z0-9+.-]+://")
@@ -99,16 +102,37 @@ def is_seekable_stream(source: Any) -> bool:
     return True
 
 
+def _is_raw_chunk_sequence(source: Any) -> bool:
+    """Return True if ``source`` is a ``list`` or ``tuple`` of raw byte-buffer chunks."""
+    return isinstance(source, (list, tuple)) and all(isinstance(item, _RAW_BUFFER_TYPES) for item in source)
+
+
+def fieldlist_or_field_types() -> tuple[type[Any] | None, type[Any] | None]:
+    """Return ``(FieldList, Field)`` classes if ``gribx.fieldlist`` is already loaded."""
+    mod = sys.modules.get("gribx.fieldlist")
+    if mod is None:
+        return None, None
+    return getattr(mod, "FieldList", None), getattr(mod, "Field", None)
+
+
+def is_fieldlist_or_field(source: Any) -> bool:
+    """Return True if ``source`` is a ``gribx.FieldList`` or ``gribx.Field`` instance."""
+    fl_cls, field_cls = fieldlist_or_field_types()
+    return (fl_cls is not None and isinstance(source, fl_cls)) or (
+        field_cls is not None and isinstance(source, field_cls)
+    )
+
+
 def classify_grib_source(source: Any) -> str:
-    """Classify ``source`` into local, memory, chunks, grib_index, remote_url, seekable_stream, fsspec_open_file, range_source, or stream."""
+    """Classify ``source`` into local, memory, chunks, fieldset, grib_index, remote_url, seekable_stream, fsspec_open_file, range_source, or stream."""
     if isinstance(source, GribIndex):
         return "grib_index"
     if isinstance(source, (bytes, bytearray, memoryview, io.BytesIO)):
         return "memory"
-    if isinstance(source, (list, tuple)):
-        return "chunks"
     if is_remote_url(source):
         return "remote_url"
+    if isinstance(source, (str, os.PathLike)):
+        return "local"
     if is_byte_range_source(source):
         return "range_source"
     if is_fsspec_open_file(source):
@@ -117,6 +141,14 @@ def classify_grib_source(source: Any) -> str:
         return "seekable_stream"
     if callable(getattr(source, "read", None)):
         return "stream"
+    if _is_raw_chunk_sequence(source):
+        return "chunks"
+    if is_fieldlist_or_field(source):
+        return "fieldset"
+    if isinstance(source, Mapping) or callable(getattr(source, "raw_message_bytes", None)):
+        return "fieldset"
+    if isinstance(source, (Sequence, Iterable)):
+        return "fieldset"
     return "local"
 
 
@@ -126,15 +158,15 @@ def is_remote_source(source: Any) -> bool:
 
 
 def source_display_label(source: Any) -> str:
-    """Return a non-consuming display label for a path, URL, bytes buffer, chunks, or file-like source."""
+    """Return a non-consuming display label for a path, URL, bytes buffer, chunks, fieldset, or file-like source."""
     if isinstance(source, (bytes, bytearray, memoryview)):
         return "<bytes>"
-    if isinstance(source, (list, tuple)):
-        return "<chunks>"
     if isinstance(source, io.BytesIO):
         return "<BytesIO>"
     if is_remote_url(source):
         return str(source)
+    if isinstance(source, (str, os.PathLike)):
+        return os.fspath(source)
     if is_byte_range_source(source):
         url = getattr(source, "url", None) or getattr(source, "path", None)
         return str(url) if isinstance(url, str) and url else "<range-source>"
@@ -143,6 +175,18 @@ def source_display_label(source: Any) -> str:
     if callable(getattr(source, "read", None)):
         name = getattr(source, "path", None) or getattr(source, "name", None)
         return str(name) if isinstance(name, (str, os.PathLike)) else "<file-like>"
+    if _is_raw_chunk_sequence(source):
+        return "<chunks>"
+    fl_cls, field_cls = fieldlist_or_field_types()
+    if field_cls is not None and isinstance(source, field_cls):
+        return str(source.source)
+    if fl_cls is not None and isinstance(source, fl_cls):
+        sources: Sequence[Any] = getattr(source, "_sources", ())
+        if len(sources) == 1:
+            return str(sources[0].label)
+        return "<fieldset>"
+    if classify_grib_source(source) == "fieldset":
+        return "<fieldset>"
     return os.fspath(source)
 
 
