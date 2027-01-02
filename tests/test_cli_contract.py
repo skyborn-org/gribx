@@ -16,6 +16,7 @@ import gribx
 from gribx.cli import (
     SUBCOMMAND_SPECS,
     TtyGuardConfig,
+    _pick_netcdf_engine,
     _resolve_netcdf_compression,
     build_parser,
     main,
@@ -23,7 +24,9 @@ from gribx.cli import (
 
 
 def _has_netcdf_backend() -> bool:
-    return any(importlib.util.find_spec(mod) is not None for mod in ("netCDF4", "h5netcdf", "scipy"))
+    return any(
+        importlib.util.find_spec(mod) is not None for mod in ("netcdfrust", "netCDF4", "h5netcdf", "scipy")
+    )
 
 
 def _collect_leaf_parsers(
@@ -547,3 +550,179 @@ def test_cli_error_envelope_json_vs_plain_text(
     assert cap_pretty.out == ""
     assert "\n" in cap_pretty.err.strip()
     assert json.loads(cap_pretty.err) == payload
+
+
+# ---------------------------------------------------------------------------
+# 7. First-class netcdf-rust CLI engine support
+# ---------------------------------------------------------------------------
+
+
+def test_netcdf_rust_engine_parser_and_selection(monkeypatch: pytest.MonkeyPatch) -> None:
+    parser = build_parser()
+    leaves = _collect_leaf_parsers(parser)
+    for cmd in ("to-netcdf", "from-netcdf"):
+        engine_action = _actions_by_opt(leaves[cmd])["--engine"]
+        assert engine_action.choices is not None
+        assert list(engine_action.choices) == ["netcdf-rust", "netcdf4", "h5netcdf", "scipy"]
+
+    # Explicit engine always takes precedence regardless of installed packages.
+    assert _pick_netcdf_engine("netcdf4") == "netcdf4"
+    assert _pick_netcdf_engine("netcdf-rust") == "netcdf-rust"
+
+    # Auto-detection prioritizes netcdf-rust ahead of netCDF4/h5netcdf/scipy.
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name: object() if name in ("netcdfrust", "netCDF4", "h5netcdf", "scipy") else None,
+    )
+    assert _pick_netcdf_engine(None) == "netcdf-rust"
+
+    # Falls back in order when netcdfrust is absent.
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name: object() if name in ("netCDF4", "h5netcdf", "scipy") else None,
+    )
+    assert _pick_netcdf_engine(None) == "netcdf4"
+
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name: object() if name in ("h5netcdf", "scipy") else None,
+    )
+    assert _pick_netcdf_engine(None) == "h5netcdf"
+
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name: object() if name == "scipy" else None,
+    )
+    assert _pick_netcdf_engine(None) == "scipy"
+
+    # Raises RuntimeError naming active subcommand and netcdf-rust when no backend is installed.
+    monkeypatch.setattr(importlib.util, "find_spec", lambda _name: None)
+    with pytest.raises(RuntimeError, match=r"to-netcdf.*netcdf-rust.*netCDF4.*h5netcdf.*scipy"):
+        _pick_netcdf_engine(None)
+    with pytest.raises(RuntimeError, match=r"from-netcdf.*netcdf-rust.*netCDF4.*h5netcdf.*scipy"):
+        _pick_netcdf_engine(None, command="from-netcdf")
+
+
+def test_to_netcdf_dispatches_netcdf_rust_with_zlib_and_atomic_false(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import sys
+    import types
+
+    src = _make_sample_grib(tmp_path / "dispatch_src.grib2", n_levels=2)
+    out_nc = tmp_path / "dispatch_out.nc"
+    calls: list[dict[str, Any]] = []
+
+    fake_mod = types.ModuleType("netcdfrust")
+
+    def _fake_to_netcdf(
+        obj: Any,
+        path: Any,
+        *,
+        encoding: Any = None,
+        atomic: bool = True,
+    ) -> dict[str, Any]:
+        calls.append({"vars": list(obj.data_vars), "path": str(path), "encoding": encoding, "atomic": atomic})
+        Path(path).write_bytes(b"FAKE-NC4")
+        return {"output_path": str(path)}
+
+    fake_mod.to_netcdf = _fake_to_netcdf  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "netcdfrust", fake_mod)
+
+    rc = main(
+        [
+            "to-netcdf",
+            str(src),
+            "-o",
+            str(out_nc),
+            "--engine",
+            "netcdf-rust",
+            "--compression",
+            "zlib",
+            "--compression-level",
+            "4",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    cap = capsys.readouterr()
+    assert cap.err == ""
+    report = json.loads(cap.out)
+    assert report["engine"] == "netcdf-rust"
+    assert report["variables"] == ["t"]
+    assert out_nc.read_bytes() == b"FAKE-NC4"
+    assert not list(tmp_path.glob("*.tmp.*"))
+    assert len(calls) == 1
+    assert calls[0]["atomic"] is False
+    assert calls[0]["encoding"] == {"t": {"zlib": True, "complevel": 4}}
+    assert calls[0]["path"] != str(out_nc)
+
+
+def test_netcdf_rust_cli_roundtrip_and_compression(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    if importlib.util.find_spec("netcdfrust") is None:
+        pytest.skip("netcdf-rust not installed")
+
+    import xarray as xr
+
+    src = _make_sample_grib(tmp_path / "rt_src.grib2", n_levels=2)
+
+    for label, comp_args in (
+        ("auto", ["--compression", "auto"]),
+        ("none", ["--compression", "none"]),
+        ("zlib", ["--compression", "zlib", "--compression-level", "4"]),
+    ):
+        nc_path = tmp_path / f"rt_{label}.nc"
+        rc_to = main(
+            [
+                "to-netcdf",
+                str(src),
+                "-o",
+                str(nc_path),
+                "--engine",
+                "netcdf-rust",
+                *comp_args,
+                "--json",
+            ]
+        )
+        assert rc_to == 0
+        cap_to = capsys.readouterr()
+        assert cap_to.err == ""
+        rep_to = json.loads(cap_to.out)
+        assert rep_to["engine"] == "netcdf-rust"
+        assert rep_to["variables"] == ["t"]
+        assert nc_path.exists()
+        assert not list(tmp_path.glob("*.tmp.*"))
+
+        grib_out = tmp_path / f"rt_{label}.grib2"
+        rc_from = main(
+            [
+                "from-netcdf",
+                str(nc_path),
+                "-o",
+                str(grib_out),
+                "--engine",
+                "netcdf-rust",
+                "--json",
+            ]
+        )
+        assert rc_from == 0
+        cap_from = capsys.readouterr()
+        assert cap_from.err == ""
+        rep_from = json.loads(cap_from.out)
+        assert rep_from["engine"] == "netcdf-rust"
+        assert grib_out.exists()
+
+        with (
+            xr.open_dataset(src, engine="gribx") as ds_orig,
+            xr.open_dataset(grib_out, engine="gribx") as ds_rt,
+        ):
+            np.testing.assert_allclose(ds_rt["t"].values, ds_orig["t"].values, rtol=0.0, atol=1e-2)
