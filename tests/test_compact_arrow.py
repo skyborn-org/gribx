@@ -1362,7 +1362,7 @@ def test_arrow_stream_zero_point_message_empty_buffers_are_aligned(dtype: str, n
     stream = idx.decode_arrow_stream(
         dtype=dtype,
         include_coords=True,
-        columns=["shortName", "level", "step"],
+        metadata_keys=["shortName", "level", "step"],
         batch_size=n_msgs,
     )
     cap = stream.__arrow_c_stream__()
@@ -1400,6 +1400,7 @@ def test_arrow_stream_zero_point_message_empty_buffers_are_aligned(dtype: str, n
         if pa is not None:
             pa_table = pa.RecordBatchReader.from_stream(stream).read_all()
             assert pa_table.num_rows == 0
+            del pa_table
     finally:
         cs.release(ctypes.byref(cs))
         del cap, stream
