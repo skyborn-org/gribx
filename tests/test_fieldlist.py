@@ -2077,6 +2077,261 @@ def test_fieldlist_mixed_remote_and_row_scan_preserves_order_and_semantics(
     np.testing.assert_array_equal(got_mixed_dim, ref_mixed_dim)
 
 
+def test_sel_and_order_by_remapping_composite_predicates_and_zero_decode(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import re
+    import gribx
+
+    items = _encode_heterogeneous_messages()
+    grib_path = tmp_path / "remapping_core.grib"
+    grib_path.write_bytes(b"".join(raw for _, _, raw in items))
+    fl = gribx.open_fieldlist(grib_path)
+    sub_g2 = fl.sel(edition=2, step=0.0)
+    assert len(sub_g2) == 6
+
+    # Ensure neither sel nor order_by ever decodes Section 7 payloads
+    def fail_decode(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("remapping sel/order_by must not decode Section 7")
+
+    monkeypatch.setattr(gribx.GribIndex, "decode_one", fail_decode)
+    monkeypatch.setattr(gribx.GribIndex, "decode_batch", fail_decode)
+
+    # Track meta_one() calls to guarantee indexed remapping stays zero-meta_one
+    meta_one_calls: list[int] = []
+    orig_meta_one = gribx.GribIndex.meta_one
+
+    def spy_meta_one(self: Any, idx: int) -> dict[str, Any]:
+        meta_one_calls.append(idx)
+        return orig_meta_one(self, idx)
+
+    monkeypatch.setattr(gribx.GribIndex, "meta_one", spy_meta_one)
+
+    remap = {"param_level": "{shortName}_{level:.0f}"}
+
+    # 1. Scalar, non-Cartesian list, regex, callable, format spec, and constant templates
+    sel_scalar = sub_g2.sel(param_level="t_850", remapping=remap)
+    assert sel_scalar.metadata("shortName", "level") == [("t", 850)]
+
+    sel_list = sub_g2.sel(param_level=["t_850", "z_200"], remapping=remap)
+    assert sorted(sel_list.metadata("shortName", "level")) == [("t", 850), ("z", 200)]
+
+    sel_regex = sub_g2.sel(param_level=re.compile(r"^z_(200|850)$"), remapping=remap)
+    assert sorted(sel_regex.metadata("shortName", "level")) == [("z", 200), ("z", 850)]
+
+    sel_callable = sub_g2.sel(param_level=lambda v: v.endswith("_500"), remapping=remap)
+    assert sorted(sel_callable.metadata("shortName", "level")) == [("t", 500), ("z", 500)]
+
+    sel_fmt = sub_g2.sel(
+        {"param_ed": "t_02"},
+        remapping={"param_ed": "{shortName}_{edition:02d}"},
+    )
+    assert sorted(sel_fmt.metadata("shortName", "level")) == [("t", 200), ("t", 500), ("t", 850)]
+
+    sel_float_raw = sub_g2.sel(
+        param_level="t_500.0",
+        remapping={"param_level": "{shortName}_{level}"},
+    )
+    assert sel_float_raw.metadata("shortName", "level") == [("t", 500)]
+
+    sel_const = sub_g2.sel(tag="const", remapping={"tag": "const"})
+    assert len(sel_const) == len(sub_g2)
+    assert len(sub_g2.sel(tag="other", remapping={"tag": "const"})) == 0
+
+    # 2. Shadowed real GRIB key skips Rust raw-key pushdown and takes precedence
+    sel_shadow = sub_g2.sel(
+        shortName=["t_850", "z_500"],
+        remapping={"shortName": "{shortName}_{level:.0f}"},
+    )
+    assert sorted(sel_shadow.metadata("shortName", "level")) == [("t", 850), ("z", 500)]
+
+    # Combine shadowed remapped key with raw scalar (Rust pushdown) and raw slice
+    sel_combo = sub_g2.sel(
+        shortName="t_500",
+        level=slice(200, 600),
+        edition=2,
+        remapping={"shortName": "{shortName}_{level:.0f}"},
+    )
+    assert sel_combo.metadata("shortName", "level") == [("t", 500)]
+
+    # 3. Unused remapping entries must not trigger extra key lookups or fallback
+    sel_unused = sub_g2.sel(
+        param_level="t_200",
+        remapping={"param_level": "{shortName}_{level:.0f}", "unused": "{doesNotExist}"},
+    )
+    assert sel_unused.metadata("shortName", "level") == [("t", 200)]
+
+    # All indexed remapping queries above must have made zero meta_one() calls
+    assert meta_one_calls == []
+
+    # 4. Missing / "undef" source keys yield None (never "None" or "undef"), no attribute traversal
+    assert len(sub_g2.sel(k="t_None", remapping={"k": "{shortName}_{nonexistentKey}"})) == 0
+    assert len(sub_g2.sel(k="t_undef", remapping={"k": "{shortName}_{number}"})) == 0
+    assert len(sub_g2.sel(k=None, remapping={"k": "{shortName}_{nonexistentKey}"})) == len(sub_g2)
+    assert len(sub_g2.sel(k=None, remapping={"k": "{shortName.__class__}"})) == len(sub_g2)
+    assert len(sub_g2.sel(k=str(str), remapping={"k": "{shortName.__class__}"})) == 0
+
+    # 5. order_by with remapping: positional, descending, kwargs custom list, dict form, shadowed key
+    ord_pos = sub_g2.order_by("param_level", ascending=False, remapping=remap)
+    assert ord_pos.metadata("shortName", "level") == [
+        ("z", 850),
+        ("z", 500),
+        ("z", 200),
+        ("t", 850),
+        ("t", 500),
+        ("t", 200),
+    ]
+
+    custom_order = ["z_200", "t_850", "z_850"]
+    ord_kw = sub_g2.order_by(param_level=custom_order, remapping=remap)
+    assert ord_kw.metadata("shortName", "level")[:3] == [("z", 200), ("t", 850), ("z", 850)]
+
+    ord_dict = sub_g2.order_by({"param_level": custom_order}, remapping=remap)
+    assert ord_dict.metadata("shortName", "level") == ord_kw.metadata("shortName", "level")
+
+    ord_shadow = sub_g2.order_by(
+        shortName=["z_200", "t_500"],
+        remapping={"shortName": "{shortName}_{level:.0f}"},
+    )
+    assert ord_shadow.metadata("shortName", "level")[:2] == [("z", 200), ("t", 500)]
+
+    # Verify single _eval_keys_per_entry call and unused remapping entries excluded
+    eval_calls: list[list[str]] = []
+    orig_eval = gribx.FieldList._eval_keys_per_entry
+
+    def spy_eval(self: Any, keys: Any, *, default: Any = None) -> list[tuple[Any, ...]]:
+        eval_calls.append(list(keys))
+        return orig_eval(self, keys, default=default)
+
+    monkeypatch.setattr(gribx.FieldList, "_eval_keys_per_entry", spy_eval)
+    ord_single = sub_g2.order_by(
+        "param_level",
+        "level",
+        remapping={"param_level": "{shortName}_{level:.0f}", "unused": "{nonexistent}"},
+    )
+    assert len(ord_single) == 6
+    assert eval_calls == [["shortName", "level"]]
+
+    # Empty FieldList + remapping works and still validates invalid remapping
+    empty_fl = gribx.FieldList()
+    assert len(empty_fl.sel(param_level="t_850", remapping=remap)) == 0
+    assert len(empty_fl.order_by("param_level", remapping=remap)) == 0
+
+    # 6. Validation errors (TypeError / ValueError) for both sel and order_by
+    for fn in (
+        lambda r: sub_g2.sel(param_level="t_850", remapping=r),
+        lambda r: sub_g2.order_by("param_level", remapping=r),
+        lambda r: empty_fl.sel(param_level="t_850", remapping=r),
+        lambda r: empty_fl.order_by("param_level", remapping=r),
+    ):
+        with pytest.raises(TypeError):
+            fn(["param_level"])  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            fn({1: "{shortName}"})  # type: ignore[dict-item]
+        with pytest.raises(TypeError):
+            fn({"param_level": 123})  # type: ignore[dict-item]
+        with pytest.raises(ValueError):
+            fn({"param_level": "{}"})
+        with pytest.raises(ValueError):
+            fn({"param_level": "{0}_{1}"})
+        with pytest.raises(ValueError):
+            fn({"param_level": "{shortName"})
+        with pytest.raises(ValueError):
+            fn({"param_level": "{level:{width}}"})
+
+
+def test_remapping_catalog_lazy_and_multi_source_fieldlist(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import gribx
+
+    ni, nj = 8, 5
+    grid = _make_grid(ni, nj)
+    data_dir = tmp_path / "remap_cat"
+    data_dir.mkdir()
+    paths: list[Path] = []
+    for day_offset, level in ((0, 500), (1, 850)):
+        msgs = []
+        for sn, base in (("t", 270.0 + day_offset), ("z", 5000.0 + day_offset)):
+            vals = _make_values(nj, ni, base)
+            msgs.append(
+                gribx.encode_grib2_message(
+                    vals.ravel(),
+                    {
+                        **grid,
+                        "shortName": sn,
+                        "typeOfLevel": "isobaricInhPa",
+                        "level": level,
+                        "dataDate": 20240701 + day_offset,
+                        "dataTime": 0,
+                        "step": 0,
+                    },
+                    packing="simple",
+                    bits_per_value=16,
+                )
+            )
+        p = data_dir / f"day_{day_offset}.grib2"
+        p.write_bytes(b"".join(msgs))
+        paths.append(p)
+
+    remap = {"param_level": "{shortName}_{level:.0f}"}
+
+    # 1. Catalog-lazy FieldList: sel and order_by with remapping & shadowed key
+    db_path = tmp_path / "remap_cat.sqlite"
+    with gribx.GribCatalog.build(data_dir, db_path) as cat:
+        cat_fl = cat.query()
+        assert len(cat_fl) == 4
+
+        cat_sel = cat_fl.sel(param_level=["t_500", "z_850"], remapping=remap)
+        assert sorted(cat_sel.metadata("shortName", "level")) == [("t", 500), ("z", 850)]
+
+        cat_shadow = cat_fl.sel(
+            shortName="z_500",
+            remapping={"shortName": "{shortName}_{level:.0f}"},
+        )
+        assert cat_shadow.metadata("shortName", "level") == [("z", 500)]
+
+        cat_missing = cat_fl.sel(k=None, remapping={"k": "{shortName}_{missingKey}"})
+        assert len(cat_missing) == 4
+
+        cat_ord = cat_fl.order_by(
+            param_level=["z_850", "t_500", "z_500", "t_850"],
+            remapping=remap,
+        )
+        assert cat_ord.metadata("shortName", "level") == [
+            ("z", 850),
+            ("t", 500),
+            ("z", 500),
+            ("t", 850),
+        ]
+
+        # 2. Mixed multi-source FieldList (indexed source + catalog-lazy source)
+        fl0 = gribx.open_fieldlist(paths[0])
+        mixed_fl = fl0 + cat.query(dataDate=20240702)
+        assert len(mixed_fl) == 4
+        mixed_sel = mixed_fl.sel(param_level=["t_500", "z_850"], remapping=remap)
+        assert sorted(mixed_sel.metadata("shortName", "level")) == [("t", 500), ("z", 850)]
+
+        mixed_ord = mixed_fl.order_by("param_level", ascending=False, remapping=remap)
+        assert mixed_ord.metadata("shortName", "level") == [
+            ("z", 850),
+            ("z", 500),
+            ("t", 850),
+            ("t", 500),
+        ]
+
+    # 3. Non-catalog fallback path (when build_field_index returns None)
+    fl_multi = gribx.open_fieldlist(paths[0]) + gribx.open_fieldlist(paths[1])
+    monkeypatch.setattr(gribx.GribIndex, "build_field_index", lambda *_a, **_kw: None)
+    fb_sel = fl_multi.sel(
+        shortName=["t_850", "z_500"],
+        remapping={"shortName": "{shortName}_{level:.0f}"},
+    )
+    assert sorted(fb_sel.metadata("shortName", "level")) == [("t", 850), ("z", 500)]
+
+
 def test_fieldlist_single_source_mixed_1d_and_2d_alt_scan_flatten(tmp_path: Path) -> None:
     import gribx
 
