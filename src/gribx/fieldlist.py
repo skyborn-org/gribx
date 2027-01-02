@@ -2109,24 +2109,49 @@ class FieldList(Sequence[Field]):
 
         self._materialize_catalog_sources()
 
+        missing_f = float(missing_value)
+
+        def _decode_and_shape(
+            decode_fn: Any,
+            arg: Any,
+            count: int,
+            entry_alt: bool,
+        ) -> Any:
+            decoded = decode_fn(
+                arg,
+                dtype=rust_dt,
+                missing_value=missing_f,
+                apply_alternative_row_scan=entry_alt,
+            )
+            if needs_cast:
+                decoded = decoded.astype(np_dt, copy=False)
+            return decoded.reshape((count,) + field_shape)
+
         # Fast path: single non-catalog source with homogeneous shape decodes straight into one buffer.
         if len(self._sources) == 1 and not self._sources[0].is_catalog_lazy:
             idx = self._sources[0].index
             assert idx is not None
             msg_indices = [m for _, m in self._entries]
-            arr = idx.decode_batch(
-                msg_indices,
-                dtype=rust_dt,
-                missing_value=float(missing_value),
-                apply_alternative_row_scan=alt_scan,
-            )
-            if needs_cast:
-                arr = arr.astype(np_dt, copy=False)
-            return arr.reshape((n,) + field_shape)
+            return _decode_and_shape(idx.decode_batch, msg_indices, n, alt_scan)
 
-        out = np.empty((n,) + field_shape, dtype=np_dt)
+        try:
+            from . import _gribx_rs
+        except ImportError:  # pragma: no cover
+            _gribx_rs = None  # type: ignore[assignment]
+        raw_decode_multi = getattr(_gribx_rs, "decode_batch_multi", None) if _gribx_rs is not None else None
+        raw_grib_index_cls = getattr(_gribx_rs, "GribIndex", None) if _gribx_rs is not None else None
+        decode_batch_multi = raw_decode_multi if callable(raw_decode_multi) else None
+        rust_grib_index_cls: type[Any] | None = (
+            raw_grib_index_cls if isinstance(raw_grib_index_cls, type) else None
+        )
+        can_multi = decode_batch_multi is not None and rust_grib_index_cls is not None
+
+        resolved_targets: list[tuple[Any, int]] = []
         grouped: dict[tuple[int, bool], list[tuple[int, int]]] = {}
-        idx_by_id: dict[int, GribIndex] = {}
+        idx_by_id: dict[int, Any] = {}
+        alt_flags: set[bool] = set()
+        all_local = can_multi
+
         for pos, ((src_pos, msg_idx), sh) in enumerate(zip(self._entries, shapes)):
             idx, grib_msg_idx = self._sources[src_pos].resolve_handle(msg_idx)
             idx_key = id(idx)
@@ -2134,36 +2159,53 @@ class FieldList(Sequence[Field]):
             entry_alt = (
                 (len(sh) == 2) if apply_alternative_row_scan is None else bool(apply_alternative_row_scan)
             )
+            alt_flags.add(entry_alt)
+            resolved_targets.append((idx, grib_msg_idx))
+            if all_local and (rust_grib_index_cls is None or not isinstance(idx, rust_grib_index_cls)):
+                all_local = False
             grouped.setdefault((idx_key, entry_alt), []).append((pos, grib_msg_idx))
 
         if len(grouped) == 1:
             (idx_key, entry_alt), items = next(iter(grouped.items()))
             idx = idx_by_id[idx_key]
             msg_indices = [m for _, m in items]
-            arr = idx.decode_batch(
-                msg_indices,
-                dtype=rust_dt,
-                missing_value=float(missing_value),
-                apply_alternative_row_scan=entry_alt,
-            )
-            if needs_cast:
-                arr = arr.astype(np_dt, copy=False)
-            return arr.reshape((n,) + field_shape)
+            return _decode_and_shape(idx.decode_batch, msg_indices, n, entry_alt)
+
+        if all_local and len(alt_flags) == 1:
+            assert decode_batch_multi is not None
+            return _decode_and_shape(decode_batch_multi, resolved_targets, n, next(iter(alt_flags)))
+
+        out = np.empty((n,) + field_shape, dtype=np_dt)
+        local_groups_by_alt: dict[bool, list[tuple[Any, list[tuple[int, int]]]]] = {}
+        fallback_groups: list[tuple[Any, bool, list[tuple[int, int]]]] = []
 
         for (idx_key, entry_alt), items in grouped.items():
             idx = idx_by_id[idx_key]
+            if can_multi and rust_grib_index_cls is not None and isinstance(idx, rust_grib_index_cls):
+                local_groups_by_alt.setdefault(entry_alt, []).append((idx, items))
+            else:
+                fallback_groups.append((idx, entry_alt, items))
+
+        for entry_alt, local_groups in local_groups_by_alt.items():
+            if len(local_groups) >= 2:
+                assert decode_batch_multi is not None
+                bucket_targets: list[tuple[Any, int]] = []
+                out_positions: list[int] = []
+                for idx, items in local_groups:
+                    for pos, grib_msg_idx in items:
+                        out_positions.append(pos)
+                        bucket_targets.append((idx, grib_msg_idx))
+                out[out_positions] = _decode_and_shape(
+                    decode_batch_multi, bucket_targets, len(out_positions), entry_alt
+                )
+            else:
+                idx, items = local_groups[0]
+                fallback_groups.append((idx, entry_alt, items))
+
+        for idx, entry_alt, items in fallback_groups:
             msg_indices = [m for _, m in items]
-            decoded = idx.decode_batch(
-                msg_indices,
-                dtype=rust_dt,
-                missing_value=float(missing_value),
-                apply_alternative_row_scan=entry_alt,
-            )
-            if needs_cast:
-                decoded = decoded.astype(np_dt, copy=False)
-            decoded = decoded.reshape((len(items),) + field_shape)
             out_positions = [pos for pos, _ in items]
-            out[out_positions] = decoded
+            out[out_positions] = _decode_and_shape(idx.decode_batch, msg_indices, len(items), entry_alt)
 
         return out
 

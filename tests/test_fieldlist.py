@@ -1740,3 +1740,338 @@ def test_field_table_bounded_repr_to_string_and_edge_cases() -> None:
     assert "&lt;script&gt;9&lt;/script&gt;" in xss_html
     assert "&lt;a&gt;" in xss_html
     assert "... (6 rows omitted)" in xss_html
+
+
+def _write_alt_scan_grib_files(
+    tmp_path: Path,
+    *,
+    prefix: str,
+    n_files: int,
+    ni: int,
+    nj: int,
+    base_temp: float,
+    file_step: float,
+    level_step: float,
+    nan_target: tuple[int, int] | None = None,
+) -> list[Path]:
+    import gribx
+
+    grid_alt = {**_make_grid(ni, nj), "alternativeRowScanning": 1}
+    files: list[Path] = []
+    for f_i in range(n_files):
+        msgs: list[bytes] = []
+        for lvl_i, lvl in enumerate((500, 850)):
+            vals = _make_values(nj, ni, base_temp + f_i * file_step + lvl_i * level_step)
+            if nan_target == (f_i, lvl_i):
+                vals = vals.copy()
+                vals[1, 2] = np.nan
+            raw_vals = vals.copy()
+            raw_vals[1::2, :] = raw_vals[1::2, ::-1]
+            msgs.append(
+                gribx.encode_grib2_message(
+                    raw_vals.ravel(),
+                    {
+                        **grid_alt,
+                        "shortName": "t",
+                        "typeOfLevel": "isobaricInhPa",
+                        "level": lvl,
+                        "dataDate": 20240701 + f_i,
+                        "dataTime": 0,
+                        "step": 0,
+                    },
+                    packing="simple",
+                    bits_per_value=16,
+                )
+            )
+        p = tmp_path / f"{prefix}_{f_i}.grib2"
+        p.write_bytes(b"".join(msgs))
+        files.append(p)
+    return files
+
+
+def test_fieldlist_multifile_to_numpy_uses_decode_batch_multi(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import gribx
+    from gribx import _gribx_rs
+
+    ni, nj = 8, 6
+    files = _write_alt_scan_grib_files(
+        tmp_path,
+        prefix="mf",
+        n_files=4,
+        ni=ni,
+        nj=nj,
+        base_temp=260.0,
+        file_step=5.0,
+        level_step=2.5,
+        nan_target=(2, 1),
+    )
+
+    fl = gribx.open_fieldlist(files)
+    # Interleave order across files to verify exact entry ordering
+    interleaved = fl[::2] + fl[1::2]
+    assert len(interleaved) == 8
+
+    # Collect baseline output via serial per-index decode_batch fallback
+    serial_refs: dict[tuple[str, bool, float, bool | None], np.ndarray] = {}
+    cases: list[tuple[str, bool, float, bool | None]] = [
+        ("float32", False, float("nan"), None),
+        ("float64", False, float("nan"), None),
+        ("float16", False, float("nan"), None),
+        ("int32", False, -9999.0, True),
+        ("float32", True, -999.0, False),
+    ]
+    with monkeypatch.context() as m:
+        m.setattr(_gribx_rs, "decode_batch_multi", None)
+        for dt, flat, mv, alt in cases:
+            serial_refs[(dt, flat, mv, alt)] = interleaved.to_numpy(
+                dtype=dt,
+                flatten=flat,
+                missing_value=mv,
+                apply_alternative_row_scan=alt,
+            )
+
+    # Spy on _gribx_rs.decode_batch_multi and verify one call per to_numpy
+    calls: list[tuple[int, str, bool]] = []
+    orig_decode_multi = _gribx_rs.decode_batch_multi
+
+    def spy_decode_multi(targets: Any, **kwargs: Any) -> np.ndarray:
+        calls.append((len(targets), str(kwargs.get("dtype")), bool(kwargs.get("apply_alternative_row_scan"))))
+        return orig_decode_multi(targets, **kwargs)
+
+    monkeypatch.setattr(_gribx_rs, "decode_batch_multi", spy_decode_multi)
+
+    for dt, flat, mv, alt in cases:
+        calls.clear()
+        got = interleaved.to_numpy(
+            dtype=dt,
+            flatten=flat,
+            missing_value=mv,
+            apply_alternative_row_scan=alt,
+        )
+        expected = serial_refs[(dt, flat, mv, alt)]
+        assert len(calls) == 1, f"expected single decode_batch_multi call for dtype={dt}, got {calls}"
+        assert calls[0][0] == len(interleaved)
+        assert got.dtype == expected.dtype
+        assert got.shape == expected.shape
+        np.testing.assert_array_equal(got, expected)
+
+    # Verify single-source non-catalog fast path still uses idx.decode_batch directly
+    single_fl = gribx.open_fieldlist(files[0])
+    calls.clear()
+    single_arr = single_fl.to_numpy(dtype="float32")
+    assert calls == []
+    assert single_arr.shape == (2, nj, ni)
+
+
+def test_fieldlist_catalog_query_uses_decode_batch_multi(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import gribx
+    from gribx import _gribx_rs
+
+    ni, nj = 8, 5
+    grid = _make_grid(ni, nj)
+    data_dir = tmp_path / "cat_data"
+    data_dir.mkdir()
+    for f_i in range(4):
+        msgs = []
+        for sn, base in (("t", 270.0 + f_i * 3.0), ("u", 10.0 + f_i)):
+            vals = _make_values(nj, ni, base)
+            msgs.append(
+                gribx.encode_grib2_message(
+                    vals.ravel(),
+                    {
+                        **grid,
+                        "shortName": sn,
+                        "typeOfLevel": "isobaricInhPa",
+                        "level": 500,
+                        "dataDate": 20240701 + f_i,
+                        "dataTime": 0,
+                        "step": 0,
+                    },
+                    packing="simple",
+                    bits_per_value=16,
+                )
+            )
+        (data_dir / f"day_{f_i}.grib2").write_bytes(b"".join(msgs))
+
+    db_path = tmp_path / "cat.sqlite"
+    with gribx.GribCatalog.build(data_dir, db_path) as cat:
+        # Baseline serial outputs
+        with monkeypatch.context() as m:
+            m.setattr(_gribx_rs, "decode_batch_multi", None)
+            fl_ref = cat.query(shortName="t", order_by="dataDate")
+            ref_np = fl_ref.to_numpy(dtype="float32")
+            ref_vals = fl_ref.values
+            ref_data = fl_ref.data(dtype="float64")
+            ref_df = fl_ref.to_pandas()
+
+        calls: list[int] = []
+        orig_decode_multi = _gribx_rs.decode_batch_multi
+
+        def spy_decode_multi(targets: Any, **kwargs: Any) -> np.ndarray:
+            calls.append(len(targets))
+            return orig_decode_multi(targets, **kwargs)
+
+        monkeypatch.setattr(_gribx_rs, "decode_batch_multi", spy_decode_multi)
+
+        # Fresh lazy catalog query -> materialize + single decode_batch_multi call per extraction
+        fl_multi = cat.query(shortName="t", order_by="dataDate")
+        assert len(fl_multi) == 4
+
+        calls.clear()
+        got_np = fl_multi.to_numpy(dtype="float32")
+        assert calls == [4]
+        np.testing.assert_array_equal(got_np, ref_np)
+
+        calls.clear()
+        got_vals = fl_multi.values
+        assert calls == [4]
+        np.testing.assert_array_equal(got_vals, ref_vals)
+
+        calls.clear()
+        got_data = fl_multi.data(dtype="float64")
+        assert calls == [4]
+        np.testing.assert_array_equal(got_data, ref_data)
+
+        calls.clear()
+        got_df = fl_multi.to_pandas()
+        assert calls == [4]
+        assert list(got_df.columns) == list(ref_df.columns)
+        np.testing.assert_array_equal(got_df["value"].to_numpy(), ref_df["value"].to_numpy())
+
+        # Single-file catalog query -> single (idx, entry_alt) group uses idx.decode_batch directly
+        fl_one_file = cat.query(dataDate=20240701)
+        assert len(fl_one_file) == 2
+        calls.clear()
+        one_arr = fl_one_file.to_numpy(dtype="float32")
+        assert calls == []
+        assert one_arr.shape == (2, nj, ni)
+
+
+def test_fieldlist_mixed_remote_and_row_scan_preserves_order_and_semantics(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import gribx
+    from gribx import _gribx_rs
+
+    class _DuckRemoteIndex:
+        """Duck-typed RemoteGribIndex wrapper that is NOT an instance of _gribx_rs.GribIndex."""
+
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+            self.decode_batch_calls: list[tuple[list[int], bool]] = []
+
+        def __len__(self) -> int:
+            return len(self._inner)
+
+        def meta_one(self, idx: int) -> dict[str, Any]:
+            return self._inner.meta_one(idx)
+
+        def metadata(self) -> list[dict[str, Any]]:
+            return self._inner.metadata()
+
+        def decode_one(self, idx: int, **kwargs: Any) -> np.ndarray:
+            return self._inner.decode_one(idx, **kwargs)
+
+        def decode_batch(self, indices: list[int], **kwargs: Any) -> np.ndarray:
+            self.decode_batch_calls.append((list(indices), bool(kwargs.get("apply_alternative_row_scan"))))
+            return self._inner.decode_batch(indices, **kwargs)
+
+        def raw_message_bytes(self, idx: int) -> bytes:
+            return self._inner.raw_message_bytes(idx)
+
+        def sub_index(self, idx: int) -> int:
+            return self._inner.sub_index(idx)
+
+    # Part A: Mixed local GribIndex (2 handles) + duck-typed RemoteGribIndex (1 handle)
+    ni, nj = 8, 6  # 48 points
+    local_paths = _write_alt_scan_grib_files(
+        tmp_path,
+        prefix="mix",
+        n_files=3,
+        ni=ni,
+        nj=nj,
+        base_temp=250.0,
+        file_step=10.0,
+        level_step=3.0,
+    )
+
+    fl_l0 = gribx.open_fieldlist(local_paths[0])
+    fl_l1 = gribx.open_fieldlist(local_paths[1])
+    duck_remote = _DuckRemoteIndex(gribx.GribIndex.open(str(local_paths[2])))
+    fl_remote = gribx.FieldList.from_grib_index(duck_remote)
+
+    # Interleave local0, remote, local1, local0, remote, local1
+    mixed_fl = fl_l0[0:1] + fl_remote[0:1] + fl_l1[0:1] + fl_l0[1:2] + fl_remote[1:2] + fl_l1[1:2]
+    assert len(mixed_fl) == 6
+
+    with monkeypatch.context() as m:
+        m.setattr(_gribx_rs, "decode_batch_multi", None)
+        ref_mixed = mixed_fl.to_numpy(dtype="float32")
+
+    duck_remote.decode_batch_calls.clear()
+    multi_calls: list[tuple[int, bool]] = []
+    orig_decode_multi = _gribx_rs.decode_batch_multi
+
+    def spy_decode_multi(targets: Any, **kwargs: Any) -> np.ndarray:
+        for handle, _ in targets:
+            assert isinstance(handle, _gribx_rs.GribIndex)
+        multi_calls.append((len(targets), bool(kwargs.get("apply_alternative_row_scan"))))
+        return orig_decode_multi(targets, **kwargs)
+
+    monkeypatch.setattr(_gribx_rs, "decode_batch_multi", spy_decode_multi)
+
+    got_mixed = mixed_fl.to_numpy(dtype="float32")
+    assert multi_calls == [(4, True)]
+    assert duck_remote.decode_batch_calls == [([0, 1], True)]
+    np.testing.assert_array_equal(got_mixed, ref_mixed)
+
+    # Part B: Mixed 1D (HEALPix Nside=2 -> 48 pts) and 2D (6x8 regular_ll with alt_scan -> 48 pts)
+    # under flatten=True and apply_alternative_row_scan=None
+    hp_paths: list[Path] = []
+    for f_i in range(2):
+        vals_1d = np.round(100.0 + f_i * 20.0 + np.arange(48, dtype=np.float64) * 0.25, 2)
+        raw_1d = gribx.encode_grib2_message(
+            vals_1d,
+            {
+                "gridType": "healpix",
+                "Nside": 2,
+                "orderingConvention": "ring",
+                "shortName": "t",
+                "typeOfLevel": "surface",
+                "level": 0,
+                "dataDate": 20240710 + f_i,
+                "dataTime": 0,
+                "step": 0,
+            },
+            packing="simple",
+            bits_per_value=16,
+        )
+        p = tmp_path / f"hp_{f_i}.grib2"
+        p.write_bytes(raw_1d)
+        hp_paths.append(p)
+
+    fl_hp0 = gribx.open_fieldlist(hp_paths[0])
+    fl_hp1 = gribx.open_fieldlist(hp_paths[1])
+    assert fl_hp0[0].shape == (48,)
+    assert fl_l0[0].shape == (6, 8)
+
+    # Interleave 2D, 1D, 2D, 1D across 4 distinct local files
+    mixed_dim_fl = fl_l0[0:1] + fl_hp0[0:1] + fl_l1[0:1] + fl_hp1[0:1]
+
+    with monkeypatch.context() as m:
+        m.setattr(_gribx_rs, "decode_batch_multi", None)
+        ref_mixed_dim = mixed_dim_fl.to_numpy(dtype="float64", flatten=True, apply_alternative_row_scan=None)
+
+    multi_calls.clear()
+    got_mixed_dim = mixed_dim_fl.to_numpy(dtype="float64", flatten=True, apply_alternative_row_scan=None)
+    # 2 multi-handle local buckets: one with alt_scan=True (2D files), one with alt_scan=False (1D files)
+    assert sorted(multi_calls) == [(2, False), (2, True)]
+    assert got_mixed_dim.shape == (4, 48)
+    np.testing.assert_array_equal(got_mixed_dim, ref_mixed_dim)
