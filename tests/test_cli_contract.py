@@ -497,3 +497,53 @@ def test_to_netcdf_compression_codecs_and_deprecation_shim(
     rc_bad = main(["to-netcdf", str(src), "-o", str(out_bad), "--compression", "bogus"])
     assert rc_bad != 0
     assert "invalid --compression" in capsys.readouterr().err.lower()
+
+
+# ---------------------------------------------------------------------------
+# 6. Structured JSON stderr error contract
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["info", "{missing}"],
+        ["ls", "{missing}"],
+        ["dump", "{missing}"],
+        ["stats", "{missing}"],
+        ["validate", "{missing}"],
+        ["count", "{missing}"],
+        ["catalog", "query", "{missing}"],
+    ],
+)
+def test_cli_error_envelope_json_vs_plain_text(
+    argv: list[str], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    missing = str(tmp_path / "nonexistent.grib2")
+    resolved = [tok.format(missing=missing) for tok in argv]
+
+    # Without --json: plain-text stderr error
+    rc_text = main(resolved)
+    cap_text = capsys.readouterr()
+    assert rc_text == 1
+    assert cap_text.out == ""
+    assert cap_text.err.startswith("gribx: error: ")
+
+    # With --json: structured JSON error payload on stderr
+    rc_json = main([*resolved, "--json"])
+    cap_json = capsys.readouterr()
+    assert rc_json == 1
+    assert cap_json.out == ""
+    assert "\n" not in cap_json.err.strip()
+    payload = json.loads(cap_json.err)
+    assert set(payload.keys()) == {"error"}
+    assert isinstance(payload["error"]["type"], str) and payload["error"]["type"]
+    assert isinstance(payload["error"]["message"], str) and payload["error"]["message"]
+
+    # With --json --pretty: pretty-printed JSON error payload on stderr
+    rc_pretty = main([*resolved, "--json", "--pretty"])
+    cap_pretty = capsys.readouterr()
+    assert rc_pretty == 1
+    assert cap_pretty.out == ""
+    assert "\n" in cap_pretty.err.strip()
+    assert json.loads(cap_pretty.err) == payload

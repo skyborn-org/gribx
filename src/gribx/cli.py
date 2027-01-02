@@ -2348,6 +2348,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     _install_sigpipe_handler()
     parser = build_parser()
     args = parser.parse_args(argv)
+    wants_json = bool(getattr(args, "json", False))
     try:
         rc = int(args.func(args))
         sys.stdout.flush()
@@ -2356,7 +2357,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         _silence_broken_stdout()
         return 0
     except Exception as exc:
-        sys.stderr.write(f"gribx: error: {exc}\n")
+        if wants_json:
+            payload = {"error": {"type": type(exc).__name__, "message": str(exc)}}
+            indent = 2 if getattr(args, "pretty", False) else None
+            sys.stderr.write(json.dumps(payload, indent=indent) + "\n")
+        else:
+            sys.stderr.write(f"gribx: error: {exc}\n")
         return 1
 
 
