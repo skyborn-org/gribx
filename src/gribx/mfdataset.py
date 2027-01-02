@@ -27,9 +27,13 @@ from .hypercube import (
     expand_item,
 )
 from .xarray_plugin import (
+    _DECODE_PARAM_NAMES,
     GribxBackendArray,
+    GribxBackendEntrypoint,
     GribxDataStore,
+    _apply_memory_cache,
     _decode_store_to_dataset,
+    _merge_open_kwargs,
     _prune_preferred_chunks,
     apply_preferred_chunks,
     compute_preferred_chunks,
@@ -58,6 +62,9 @@ def _unwrap_gribx_ondisk_array(data: Any) -> GribxOnDiskArray | None:
             return cur
         if isinstance(cur, GribxBackendArray):
             return cur.array
+        if isinstance(cur, xr.core.indexing.MemoryCachedArray):
+            cur = cur.array
+            continue
         if isinstance(cur, xr.core.indexing.LazilyIndexedArray):
             if not _is_identity_lazily_indexed(cur):
                 return None
@@ -876,7 +883,7 @@ def open_mfdataset(
     paths: Any,
     *,
     filter_by_keys: Mapping[str, Any] | None = None,
-    engine: str | None = None,
+    engine: str | type[GribxBackendEntrypoint] | None = None,
     preprocess: Callable[[xr.Dataset], xr.Dataset] | None = None,
     combine: str = "by_coords",
     parallel: bool = True,
@@ -900,15 +907,21 @@ def open_mfdataset(
     and optional Dask chunking), and combines them via ``xr.combine_by_coords``
     or ``xr.concat`` with zero spatial interpolation.
     """
-    if engine is not None and engine != "gribx":
+    if engine is not None and engine not in ("gribx", GribxBackendEntrypoint):
         raise ValueError("only engine=='gribx' is supported")
 
     file_paths = _resolve_paths(paths)
     defs_list = defs_list_or_none(definitions_path)
 
-    backend_kwargs = dict(kwargs.pop("backend_kwargs", {}) or {})
-    if cf_grid_mapping:
-        backend_kwargs["cf_grid_mapping"] = True
+    merge_input = dict(kwargs)
+    if filter_by_keys is not None:
+        merge_input["filter_by_keys"] = filter_by_keys
+    backend_kwargs, raw_decode_kwargs, _ = _merge_open_kwargs(
+        merge_input,
+        cf_grid_mapping=cf_grid_mapping,
+        caller="open_mfdataset",
+    )
+    decode_kwargs = {k: v for k, v in raw_decode_kwargs.items() if k in _DECODE_PARAM_NAMES}
     if storage_options is not None:
         backend_kwargs["storage_options"] = storage_options
     bk_index_url = backend_kwargs.pop("index_url", None)
@@ -916,30 +929,17 @@ def open_mfdataset(
     per_source_index_urls = resolve_per_source_index_urls(file_paths, effective_index_url)
     if header_probe is not None:
         backend_kwargs["header_probe"] = header_probe
-    user_squeeze = backend_kwargs.pop("squeeze", kwargs.pop("squeeze", True))
-    if filter_by_keys is not None:
-        merged_fbk = dict(backend_kwargs.get("filter_by_keys") or {})
-        merged_fbk.update(filter_by_keys)
-        backend_kwargs["filter_by_keys"] = merged_fbk
+    user_squeeze = backend_kwargs.pop("squeeze", True)
     if defs_list is not None and "definitions_path" not in backend_kwargs:
         backend_kwargs["definitions_path"] = defs_list
     # Keep length-1 header dimensions (e.g. time, step) during combine so
     # xr.combine_by_coords can concatenate cleanly across files.
     backend_kwargs["squeeze"] = False
 
-    decode_param_names = {
-        "mask_and_scale",
-        "decode_times",
-        "concat_characters",
-        "decode_coords",
-        "drop_variables",
-        "use_cftime",
-        "decode_timedelta",
-    }
-    decode_kwargs = {k: kwargs.pop(k) for k in list(kwargs) if k in decode_param_names}
-    if kwargs:
-        for k, v in kwargs.items():
-            backend_kwargs.setdefault(k, v)
+    requested_cache = decode_kwargs.get("cache")
+    per_file_decode_kwargs = dict(decode_kwargs)
+    if chunks is not None:
+        per_file_decode_kwargs["cache"] = False
 
     if skip_corrupted and "grib_errors" not in backend_kwargs:
         backend_kwargs["grib_errors"] = "warn"
@@ -1010,7 +1010,7 @@ def open_mfdataset(
                     )
                     bk["grib_index"] = local_grib_indexes[i]
                 store = GribxDataStore(path, **bk)
-            ds = _decode_store_to_dataset(store, **decode_kwargs)
+            ds = _decode_store_to_dataset(store, **per_file_decode_kwargs)
             if preprocess is not None:
                 ds = preprocess(ds)
             datasets.append(ds)
@@ -1070,6 +1070,8 @@ def open_mfdataset(
 
         if chunks is not None:
             combined = apply_preferred_chunks(combined, chunks)
+        elif requested_cache is True:
+            _apply_memory_cache(combined, True)
         if len(datasets) > 1 or combined is not datasets[0]:
             combined.set_close(_MultiFileCloser(datasets))
         return combined
