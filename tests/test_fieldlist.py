@@ -2196,3 +2196,56 @@ def test_fieldlist_single_source_mixed_1d_and_2d_alt_scan_flatten(tmp_path: Path
             got_2d_only = spy_fl[[1, 3]].to_numpy(dtype="float64", flatten=True)
             assert spy.calls == [([1, 3], True)]
             np.testing.assert_array_equal(got_2d_only, got[[1, 3]])
+
+
+def test_to_pandas_nearest_point_preserves_distinct_coords_sharing_flat_index(tmp_path: Path) -> None:
+    import gribx
+
+    pd = pytest.importorskip("pandas")
+
+    grid_a = {
+        "gridType": "regular_ll",
+        "Ni": 3,
+        "Nj": 3,
+        "latitudeOfFirstGridPointInDegrees": 50.0,
+        "latitudeOfLastGridPointInDegrees": 52.0,
+        "longitudeOfFirstGridPointInDegrees": 10.0,
+        "longitudeOfLastGridPointInDegrees": 12.0,
+        "iDirectionIncrementInDegrees": 1.0,
+        "jDirectionIncrementInDegrees": 1.0,
+        "iScansNegatively": 0,
+        "jScansPositively": 1,
+        "jPointsAreConsecutive": 0,
+        "alternativeRowScanning": 0,
+    }
+    grid_b = {
+        **grid_a,
+        "latitudeOfFirstGridPointInDegrees": 40.0,
+        "latitudeOfLastGridPointInDegrees": 42.0,
+        "longitudeOfFirstGridPointInDegrees": 15.0,
+        "longitudeOfLastGridPointInDegrees": 17.0,
+    }
+    vals_a = np.arange(100.0, 109.0, dtype=np.float64)
+    vals_b = np.arange(200.0, 209.0, dtype=np.float64)
+    base_meta = {
+        "shortName": "t",
+        "typeOfLevel": "isobaricInhPa",
+        "dataDate": 20240710,
+        "dataTime": 0,
+        "step": 0,
+    }
+    path = tmp_path / "het_same_pt_idx.grib2"
+    path.write_bytes(
+        gribx.encode_grib2_message(vals_a, {**base_meta, **grid_a, "level": 850})
+        + gribx.encode_grib2_message(vals_b, {**base_meta, **grid_b, "level": 500})
+    )
+
+    fl = gribx.open_fieldlist(path)
+    assert fl[0].grib_index.nearest_point(fl[0].index, 35.0, 5.0)[0] == 0
+    assert fl[1].grib_index.nearest_point(fl[1].index, 35.0, 5.0)[0] == 0
+    df = fl.to_pandas(latitude=35.0, longitude=5.0, columns="level")
+    assert isinstance(df, pd.DataFrame)
+    assert list(df["level"]) == [850, 500]
+    np.testing.assert_allclose(df["lat"].to_numpy(), [50.0, 40.0])
+    np.testing.assert_allclose(df["lon"].to_numpy(), [10.0, 15.0])
+    np.testing.assert_allclose(df["value"].to_numpy(), [100.0, 200.0], atol=1e-3)

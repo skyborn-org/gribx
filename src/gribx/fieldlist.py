@@ -2704,8 +2704,8 @@ class FieldList(Sequence[Field]):
     ) -> list[Any]:
         """Build merged ``xr.Dataset`` list reusing this single-source ``GribIndex``."""
         from .xarray_plugin import (
-            _prune_preferred_chunks,
             _raw_open_datasets_from_index,
+            _squeeze_non_geo_dims,
             apply_preferred_chunks,
             merge_datasets,
         )
@@ -2744,9 +2744,7 @@ class FieldList(Sequence[Field]):
                 combine_attrs="identical",
                 compat="no_conflicts",
             ):
-                out = ds.squeeze() if squeeze else ds
-                if squeeze:
-                    _prune_preferred_chunks(out)
+                out = _squeeze_non_geo_dims(ds) if squeeze else ds
                 if chunks is not None:
                     out = apply_preferred_chunks(out, chunks)
                 merged.append(out)

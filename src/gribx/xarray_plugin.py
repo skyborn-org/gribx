@@ -507,12 +507,25 @@ def compute_preferred_chunks(
     return preferred
 
 
+_GEO_DIMS = frozenset({"latitude", "longitude", "y", "x", "values", "points"})
+
+
 def _prune_preferred_chunks(ds: xr.Dataset) -> None:
     """Drop squeezed dimensions from ``encoding['preferred_chunks']`` so keys match ``var.dims``."""
     for var in ds._variables.values():
         pref = var.encoding.get("preferred_chunks")
         if isinstance(pref, Mapping):
             var.encoding["preferred_chunks"] = {d: pref[d] for d in var.dims if d in pref}
+
+
+def _squeeze_non_geo_dims(ds: xr.Dataset) -> xr.Dataset:
+    """Squeeze size-1 dimensions excluding horizontal geographic axes and prune preferred_chunks."""
+    squeeze_dims = [d for d, size in ds.sizes.items() if size == 1 and d not in _GEO_DIMS]
+    if squeeze_dims:
+        out = ds.squeeze(dim=squeeze_dims, drop=False)
+        _prune_preferred_chunks(out)
+        return out
+    return ds
 
 
 def apply_preferred_chunks(ds: xr.Dataset, chunks: Any) -> xr.Dataset:
@@ -1563,9 +1576,7 @@ def _open_datasets_from_config(
                 combine_attrs="identical",
                 compat="no_conflicts",
             ):
-                out = ds.squeeze() if squeeze else ds
-                if squeeze:
-                    _prune_preferred_chunks(out)
+                out = _squeeze_non_geo_dims(ds) if squeeze else ds
                 if chunks is not None:
                     out = apply_preferred_chunks(out, chunks)
                 merged.append(out)

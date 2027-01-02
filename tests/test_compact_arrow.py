@@ -1407,3 +1407,61 @@ def test_arrow_stream_zero_point_message_empty_buffers_are_aligned(dtype: str, n
 
     gc.collect()
     assert gribx.arrow_live_stream_count() == baseline
+
+
+def test_extract_points_arrow_stream_rejects_heterogeneous_grids() -> None:
+    base_grid = {
+        "gridType": "regular_ll",
+        "Ni": 3,
+        "Nj": 3,
+        "latitudeOfFirstGridPointInDegrees": 50.0,
+        "latitudeOfLastGridPointInDegrees": 52.0,
+        "longitudeOfFirstGridPointInDegrees": 10.0,
+        "longitudeOfLastGridPointInDegrees": 12.0,
+        "iDirectionIncrementInDegrees": 1.0,
+        "jDirectionIncrementInDegrees": 1.0,
+        "iScansNegatively": 0,
+        "jScansPositively": 1,
+        "jPointsAreConsecutive": 0,
+        "alternativeRowScanning": 0,
+    }
+    diff_extent_grid = {
+        **base_grid,
+        "latitudeOfFirstGridPointInDegrees": 40.0,
+        "latitudeOfLastGridPointInDegrees": 42.0,
+        "longitudeOfFirstGridPointInDegrees": 100.0,
+        "longitudeOfLastGridPointInDegrees": 102.0,
+    }
+    diff_scan_grid = {**base_grid, "alternativeRowScanning": 1}
+    vals = np.arange(9, dtype=np.float64)
+    raw = b"".join(
+        [
+            gribx.encode_grib2_message(vals, {**base_grid, "shortName": "t", "step": 0}),
+            gribx.encode_grib2_message(vals, {**diff_extent_grid, "shortName": "t", "step": 6}),
+            gribx.encode_grib2_message(vals, {**diff_scan_grid, "shortName": "t", "step": 12}),
+            gribx.encode_grib2_message(vals + 1.0, {**base_grid, "shortName": "t", "step": 18}),
+        ]
+    )
+
+    with pytest.raises(ValueError, match="uniform grid"):
+        gribx.extract_points_arrow_stream(raw, [50.0], [10.0])
+
+    with pytest.raises(ValueError, match="uniform grid"):
+        gribx.extract_points_arrow_stream(raw, [50.0], [10.0], indices=[0, 2])
+
+    uniform_stream = gribx.extract_points_arrow_stream(raw, [50.0], [10.0], indices=[0, 3])
+    cap = uniform_stream.__arrow_c_stream__()
+    cs = CArrowArrayStream.from_address(_PyCapsule_GetPointer(cap, b"arrow_array_stream"))
+    try:
+        rows = 0
+        while True:
+            batch = CArrowArray()
+            assert cs.get_next(ctypes.byref(cs), ctypes.byref(batch)) == 0
+            if not bool(batch.release):
+                break
+            rows += int(batch.length)
+            batch.release(ctypes.byref(batch))
+        assert rows == 2
+    finally:
+        cs.release(ctypes.byref(cs))
+        del cap, uniform_stream
