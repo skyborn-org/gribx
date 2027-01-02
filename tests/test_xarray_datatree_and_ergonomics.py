@@ -873,3 +873,55 @@ def test_decode_cf_and_cache_kwargs_across_shared_xarray_readers(tmp_path: Path)
     if hasattr(xr, "DataTree"):
         with pytest.raises(TypeError, match="unexpected keyword argument 'unknown_kwarg'"):
             gribx.open_datatree(single_path, unknown_kwarg=True)
+
+
+def test_open_datasets_and_datatree_preserve_size_one_geographic_dims(tmp_path: Path) -> None:
+    for ni, nj, lat2, lon2 in [(4, 1, 20.0, 30.0), (1, 3, 0.0, 0.0)]:
+        raw = gribx.encode_grib2_message(
+            np.arange(ni * nj, dtype=np.float64) + 270.0,
+            _base_ll_meta(
+                shortName="t",
+                typeOfLevel="isobaricInhPa",
+                level=500,
+                Ni=ni,
+                Nj=nj,
+                latitudeOfFirstGridPointInDegrees=20.0,
+                latitudeOfLastGridPointInDegrees=lat2,
+                longitudeOfFirstGridPointInDegrees=0.0,
+                longitudeOfLastGridPointInDegrees=lon2,
+            ),
+        )
+        p = tmp_path / f"geo_size1_{ni}x{nj}.grib2"
+        p.write_bytes(raw)
+
+        with gribx.open_dataset(p) as ds_ref:
+            assert ds_ref["t"].dims == ("latitude", "longitude")
+            assert ds_ref["t"].shape == (nj, ni)
+
+        dss = gribx.open_datasets(p)
+        try:
+            assert len(dss) == 1
+            assert dss[0]["t"].dims == ("latitude", "longitude")
+            assert dss[0]["t"].shape == (nj, ni)
+            assert "step" not in dss[0]["t"].dims
+        finally:
+            for ds in dss:
+                ds.close()
+
+        fl = gribx.open_fieldlist(p)
+        fl_dss = fl.to_datasets()
+        try:
+            assert len(fl_dss) == 1
+            assert fl_dss[0]["t"].dims == ("latitude", "longitude")
+            assert fl_dss[0]["t"].shape == (nj, ni)
+        finally:
+            for ds in fl_dss:
+                ds.close()
+
+        if hasattr(xr, "DataTree"):
+            with gribx.open_datatree(p) as dt_open:
+                assert dt_open["isobaricInhPa"]["t"].dims == ("latitude", "longitude")
+                assert dt_open["isobaricInhPa"]["t"].shape == (nj, ni)
+            with fl.to_datatree() as dt_fl:
+                assert dt_fl["isobaricInhPa"]["t"].dims == ("latitude", "longitude")
+                assert dt_fl["isobaricInhPa"]["t"].shape == (nj, ni)

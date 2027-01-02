@@ -27,15 +27,15 @@ from .hypercube import (
     expand_item,
 )
 from .xarray_plugin import (
+    _GEO_DIMS,
     GribxBackendArray,
     GribxDataStore,
     _decode_store_to_dataset,
-    _prune_preferred_chunks,
+    _squeeze_non_geo_dims,
     apply_preferred_chunks,
     compute_preferred_chunks,
 )
 
-_GEO_DIMS = frozenset({"latitude", "longitude", "y", "x", "values", "points"})
 _MAX_REMOTE_OPEN_WORKERS = 8
 
 
@@ -1063,10 +1063,7 @@ def open_mfdataset(
                 combined = combined_raw
 
         if user_squeeze:
-            squeeze_dims = [d for d, size in combined.sizes.items() if size == 1 and d not in _GEO_DIMS]
-            if squeeze_dims:
-                combined = combined.squeeze(dim=squeeze_dims, drop=False)
-                _prune_preferred_chunks(combined)
+            combined = _squeeze_non_geo_dims(combined)
 
         if chunks is not None:
             combined = apply_preferred_chunks(combined, chunks)

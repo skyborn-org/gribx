@@ -123,16 +123,6 @@ def _is_multi_file_source(source: Any) -> bool:
     return False
 
 
-def _normalize_fbk_for_rust(fbk: Mapping[str, Any]) -> dict[str, Any]:
-    out: dict[str, Any] = {}
-    for k, v in fbk.items():
-        if isinstance(v, (set, frozenset)):
-            out[str(k)] = list(v)
-        else:
-            out[str(k)] = v
-    return out
-
-
 _FBK_CAST_TYPES: dict[str, type | None] = {
     "int": int,
     "float": float,
@@ -201,8 +191,15 @@ def _open_filtered_index(
 ) -> tuple[GribIndex, bool]:
     if isinstance(src_item, GribIndex):
         return src_item, False
+    rust_fbk: dict[str, Any] = {}
+    py_fbk: dict[str, Any] = {}
     if fbk:
-        rust_fbk = _normalize_fbk_for_rust(fbk)
+        from .fieldlist import _split_filters_for_rust
+
+        rust_fbk, py_fbk = _split_filters_for_rust(fbk)
+    pushdown_fbk = rust_fbk if (rust_fbk and not py_fbk) else None
+    if pushdown_fbk:
+        rust_fbk = pushdown_fbk
         if isinstance(src_item, str):
             return (
                 GribIndex.open(

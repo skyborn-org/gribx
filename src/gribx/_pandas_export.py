@@ -80,21 +80,25 @@ def _extract_nearest_point_columns(
     """Resolve nearest finite grid point and partially decode values via Rust bindings."""
     import numpy as np
 
-    from ._source import is_usable_grid_md5
+    from ._source import normalize_usable_grid_md5
 
     fieldlist._materialize_catalog_sources()
     shapes = fieldlist._resolve_entry_shapes()
     md5_rows = fieldlist._eval_keys_per_entry(("md5GridSection",), default=None)
     md5_vals = [row[0] for row in md5_rows]
 
+    n_fields = len(fieldlist._entries)
+    lat_col = np.empty(n_fields, dtype=np.float64)
+    lon_col = np.empty(n_fields, dtype=np.float64)
+
     nearest_by_md5: dict[tuple[int, str], tuple[int, float, float]] = {}
     nearest_by_msg: dict[tuple[int, int], tuple[int, float, float]] = {}
-    groups: dict[tuple[int, int, bool], tuple[Any, list[int], list[int], float, float]] = {}
+    groups: dict[tuple[int, int, bool], tuple[Any, list[int], list[int]]] = {}
 
     for pos, ((src_pos, msg_idx), sh, md5_val) in enumerate(zip(fieldlist._entries, shapes, md5_vals)):
         idx, grib_idx = fieldlist._sources[src_pos].resolve_handle(msg_idx)
         idx_key = id(idx)
-        sig = str(md5_val) if is_usable_grid_md5(md5_val) else None
+        sig = normalize_usable_grid_md5(md5_val)
         md5_key = (idx_key, sig) if sig is not None else None
         if md5_key is not None and md5_key in nearest_by_md5:
             pt_idx, pt_lat, pt_lon = nearest_by_md5[md5_key]
@@ -106,20 +110,21 @@ def _extract_nearest_point_columns(
                 nearest_by_md5[md5_key] = (pt_idx, pt_lat, pt_lon)
             nearest_by_msg[(idx_key, grib_idx)] = (pt_idx, pt_lat, pt_lon)
 
+        lat_col[pos] = pt_lat
+        lon_col[pos] = pt_lon
         alt_scan = len(sh) == 2
         gkey = (idx_key, pt_idx, alt_scan)
         bucket = groups.get(gkey)
         if bucket is None:
-            groups[gkey] = (idx, [pos], [grib_idx], pt_lat, pt_lon)
+            groups[gkey] = (idx, [pos], [grib_idx])
         else:
             bucket[1].append(pos)
             bucket[2].append(grib_idx)
 
-    n_fields = len(fieldlist._entries)
     missing_f = float(missing_value)
 
     if len(groups) == 1:
-        (_, g_pt_idx, alt_scan), (idx, _, msg_indices, pt_lat, pt_lon) = next(iter(groups.items()))
+        (_, g_pt_idx, alt_scan), (idx, _, msg_indices) = next(iter(groups.items()))
         vals = idx.extract_points(
             msg_indices,
             [g_pt_idx],
@@ -129,16 +134,10 @@ def _extract_nearest_point_columns(
         )
         if needs_cast:
             vals = vals.astype(np_dt, copy=False)
-        return (
-            np.full(n_fields, pt_lat, dtype=np.float64),
-            np.full(n_fields, pt_lon, dtype=np.float64),
-            vals[:, 0],
-        )
+        return lat_col, lon_col, vals[:, 0]
 
-    lat_col = np.empty(n_fields, dtype=np.float64)
-    lon_col = np.empty(n_fields, dtype=np.float64)
     val_col = np.empty(n_fields, dtype=np_dt)
-    for (_, g_pt_idx, alt_scan), (idx, positions, msg_indices, pt_lat, pt_lon) in groups.items():
+    for (_, g_pt_idx, alt_scan), (idx, positions, msg_indices) in groups.items():
         vals = idx.extract_points(
             msg_indices,
             [g_pt_idx],
@@ -148,8 +147,6 @@ def _extract_nearest_point_columns(
         )
         if needs_cast:
             vals = vals.astype(np_dt, copy=False)
-        lat_col[positions] = pt_lat
-        lon_col[positions] = pt_lon
         val_col[positions] = vals[:, 0]
     return lat_col, lon_col, val_col
 

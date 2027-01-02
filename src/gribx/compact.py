@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
 
-from . import GribArrowArray, GribArrowStream, GribDlpackBuffer, _open_lightweight_grib_index
+from . import GribArrowArray, GribArrowStream, GribDlpackBuffer, GribIndex, _open_lightweight_grib_index
+from ._source import normalize_usable_grid_md5
 
 
 def compact_to_masked_array(
@@ -193,6 +195,48 @@ def decode_arrow_stream(
     )
 
 
+def _comparable_grid_spec_value(val: Any) -> Any:
+    if isinstance(val, float) and math.isnan(val):
+        return ("__nan__",)
+    if isinstance(val, dict):
+        return {k: _comparable_grid_spec_value(v) for k, v in val.items()}
+    if isinstance(val, (list, tuple)):
+        return tuple(_comparable_grid_spec_value(v) for v in val)
+    return val
+
+
+def _comparable_grid_spec(idx: GribIndex, msg_idx: int) -> dict[str, Any]:
+    spec = idx.grid_spec(msg_idx)
+    return {
+        k: _comparable_grid_spec_value(v)
+        for k, v in spec.items()
+        if k not in ("md5_grid_section", "template_number")
+    }
+
+
+def _validate_uniform_grid_index(idx: GribIndex, msg_indices: Sequence[int] | range) -> None:
+    if len(msg_indices) <= 1:
+        return
+    ref_msg = msg_indices[0]
+    ref_hash = normalize_usable_grid_md5(idx.grid_hash(ref_msg))
+    seen_hashes: set[str] = {ref_hash} if ref_hash is not None else set()
+    ref_spec: dict[str, Any] | None = None
+
+    for msg_idx in msg_indices[1:]:
+        msg_hash = normalize_usable_grid_md5(idx.grid_hash(msg_idx))
+        if msg_hash is not None and msg_hash in seen_hashes:
+            continue
+        if ref_spec is None:
+            ref_spec = _comparable_grid_spec(idx, ref_msg)
+        if _comparable_grid_spec(idx, msg_idx) != ref_spec:
+            raise ValueError(
+                "extract_points_arrow_stream() requires a uniform grid across selected messages; "
+                "found heterogeneous grid specifications. Filter indices before extraction."
+            )
+        if msg_hash is not None:
+            seen_hashes.add(msg_hash)
+
+
 def extract_points_arrow_stream(
     source: Any,
     lats: Any,
@@ -228,7 +272,10 @@ def extract_points_arrow_stream(
             batch_size=batch_size,
         )
 
-    ref_msg = sel[0] if sel is not None else 0
+    target_msgs: Sequence[int] | range = sel if sel is not None else range(len(idx))
+    _validate_uniform_grid_index(idx, target_msgs)
+
+    ref_msg = target_msgs[0]
     flat_indices: list[int] = []
     near_lats: list[float] = []
     near_lons: list[float] = []

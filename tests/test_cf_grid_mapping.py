@@ -1044,3 +1044,93 @@ def test_reduced_gg_cf_crs_includes_pl_and_gribx_contract_shapes(tmp_path: Path)
         assert ds_hp_cf.coords["crs"].attrs["grid_mapping_name"] == "healpix"
         assert ds_hp_cf.coords["crs"].attrs["healpix_nside"] == 2
         assert ds_hp_cf.coords["crs"].attrs["indexing_scheme"] == "nested"
+
+
+def test_mercator_orientation_of_grid_and_albers_scalar_standard_parallel(tmp_path: Path) -> None:
+    import gribx
+    from gribx.cf_crs import cf_crs_from_grid_spec
+    from gribx.writer import _infer_grib_meta_from_cf_grid_mapping
+
+    pyproj = pytest.importorskip("pyproj")
+    xr = pytest.importorskip("xarray")
+
+    merc_spec = {
+        "grid_type": "mercator",
+        "lad": 20.0,
+        "lov": None,
+        "orientation_of_grid": 10.0,
+        "earth": {"is_oblate": False, "radius_m": 6371229.0},
+    }
+    merc_attrs = cf_crs_from_grid_spec(merc_spec)
+    assert merc_attrs is not None
+    assert merc_attrs["longitude_of_projection_origin"] == 10.0
+    assert pyproj.CRS.from_cf(dict(merc_attrs)) == pyproj.CRS.from_wkt(merc_attrs["crs_wkt"])
+
+    merc_zero_orient = cf_crs_from_grid_spec(
+        {
+            "grid_type": "mercator",
+            "lad": 0.0,
+            "lov": 45.0,
+            "orientation_of_grid": 0.0,
+            "earth": {"is_oblate": False, "radius_m": 6371229.0},
+        }
+    )
+    assert merc_zero_orient is not None
+    assert merc_zero_orient["longitude_of_projection_origin"] == 0.0
+
+    merc_lov_fallback = cf_crs_from_grid_spec(
+        {
+            "grid_type": "mercator",
+            "lad": 15.0,
+            "lov": 120.0,
+            "orientation_of_grid": None,
+            "earth": {"is_oblate": False, "radius_m": 6371229.0},
+        }
+    )
+    assert merc_lov_fallback is not None
+    assert merc_lov_fallback["longitude_of_projection_origin"] == 120.0
+
+    merc_raw = gribx.encode_grib2_message(
+        np.arange(12, dtype=np.float64),
+        _base_meta(
+            gridType="mercator",
+            Ni=4,
+            Nj=3,
+            latitudeOfFirstGridPointInDegrees=0.0,
+            latitudeOfLastGridPointInDegrees=20.0,
+            longitudeOfFirstGridPointInDegrees=10.0,
+            longitudeOfLastGridPointInDegrees=40.0,
+            LaDInDegrees=20.0,
+            orientationOfTheGridInDegrees=10.0,
+            DxInMetres=50000.0,
+            DyInMetres=50000.0,
+        ),
+    )
+    merc_path = tmp_path / "mercator_orientation.grib2"
+    merc_path.write_bytes(merc_raw)
+    with gribx.open_dataset(merc_path, cf_grid_mapping=True) as ds_merc:
+        assert ds_merc.coords["crs"].attrs["longitude_of_projection_origin"] == pytest.approx(10.0)
+
+    for sp_val in (35.0, [35.0]):
+        da_albers = xr.DataArray(
+            np.zeros((2, 2), dtype=np.float64),
+            dims=("y", "x"),
+            coords={
+                "crs": xr.Variable(
+                    (),
+                    np.int32(0),
+                    attrs={
+                        "grid_mapping_name": "albers_conical_equal_area",
+                        "standard_parallel": sp_val,
+                        "latitude_of_projection_origin": 40.0,
+                        "longitude_of_central_meridian": 265.0,
+                    },
+                )
+            },
+            attrs={"grid_mapping": "crs"},
+        )
+        inferred: dict[str, Any] = {}
+        _infer_grib_meta_from_cf_grid_mapping(da_albers, inferred)
+        assert inferred["gridType"] == "albers"
+        assert inferred["Latin1InDegrees"] == pytest.approx(35.0)
+        assert inferred["Latin2InDegrees"] == pytest.approx(35.0)
