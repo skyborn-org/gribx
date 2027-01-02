@@ -2249,3 +2249,444 @@ def test_single_message_sliced_pull_concurrency_and_single_range_bounds() -> Non
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_open_remote_async_offloads_decode_and_planning_off_event_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    simple_msg = _encode_msg(ni=16, nj=9, short_name="t", level=500, type_of_level="isobaricInhPa")
+    ccsds_msg = _encode_msg(
+        ni=16,
+        nj=9,
+        short_name="t",
+        level=500,
+        type_of_level="isobaricInhPa",
+        packing="ccsds",
+    )
+    simple_entries = [
+        {
+            "offset": 0,
+            "length": len(simple_msg),
+            "shortName": "t",
+            "typeOfLevel": "isobaricInhPa",
+            "level": 500,
+        }
+    ]
+    ccsds_entries = [
+        {
+            "offset": 0,
+            "length": len(ccsds_msg),
+            "shortName": "t",
+            "typeOfLevel": "isobaricInhPa",
+            "level": 500,
+        }
+    ]
+
+    recorded_tids: dict[str, list[int]] = {
+        "open_from_chunks": [],
+        "collect_bitmap": [],
+        "plan_sliced": [],
+        "finalize_sliced": [],
+        "finalize_tail": [],
+    }
+
+    orig_open_from_chunks = gribx_remote._open_from_chunks_and_slice
+    orig_collect_bitmap = gribx_remote._collect_bitmap_tail_spans
+    orig_plan_sliced = gribx_remote._plan_sliced_pull
+    orig_finalize_sliced = gribx_remote._finalize_sliced_pull
+    orig_finalize_tail = gribx_remote._finalize_tail_fallback
+
+    def _wrap_open_from_chunks(*args: Any, **kwargs: Any) -> Any:
+        recorded_tids["open_from_chunks"].append(threading.get_ident())
+        return orig_open_from_chunks(*args, **kwargs)
+
+    def _wrap_collect_bitmap(*args: Any, **kwargs: Any) -> Any:
+        recorded_tids["collect_bitmap"].append(threading.get_ident())
+        return orig_collect_bitmap(*args, **kwargs)
+
+    def _wrap_plan_sliced(*args: Any, **kwargs: Any) -> Any:
+        recorded_tids["plan_sliced"].append(threading.get_ident())
+        return orig_plan_sliced(*args, **kwargs)
+
+    def _wrap_finalize_sliced(*args: Any, **kwargs: Any) -> Any:
+        recorded_tids["finalize_sliced"].append(threading.get_ident())
+        return orig_finalize_sliced(*args, **kwargs)
+
+    def _wrap_finalize_tail(*args: Any, **kwargs: Any) -> Any:
+        recorded_tids["finalize_tail"].append(threading.get_ident())
+        return orig_finalize_tail(*args, **kwargs)
+
+    monkeypatch.setattr(gribx_remote, "_open_from_chunks_and_slice", _wrap_open_from_chunks)
+    monkeypatch.setattr(gribx_remote, "_collect_bitmap_tail_spans", _wrap_collect_bitmap)
+    monkeypatch.setattr(gribx_remote, "_plan_sliced_pull", _wrap_plan_sliced)
+    monkeypatch.setattr(gribx_remote, "_finalize_sliced_pull", _wrap_finalize_sliced)
+    monkeypatch.setattr(gribx_remote, "_finalize_tail_fallback", _wrap_finalize_tail)
+
+    async def _run() -> int:
+        loop_tid = threading.get_ident()
+
+        async def _fetch_simple(_u: str, rng: tuple[int, int] | None) -> bytes:
+            if rng is None:
+                return simple_msg
+            return simple_msg[rng[0] : rng[1] + 1]
+
+        async def _fetch_ccsds(_u: str, rng: tuple[int, int] | None) -> bytes:
+            if rng is None:
+                return ccsds_msg
+            return ccsds_msg[rng[0] : rng[1] + 1]
+
+        # 1. Full-fetch path
+        ds_full, st_full = await gribx.open_remote_async_with_stats(
+            "https://example.invalid/simple.grib2",
+            entries=simple_entries,
+            fetcher=_fetch_simple,
+        )
+        try:
+            assert st_full.strategy == "full_fetch"
+            assert "t" in ds_full
+        finally:
+            ds_full.close()
+
+        # 2. Sliced-pull path
+        ds_sliced, st_sliced = await gribx.open_remote_async_with_stats(
+            "https://example.invalid/simple.grib2",
+            entries=simple_entries,
+            fetcher=_fetch_simple,
+            lat_slice=slice(60.0, -60.0),
+            lon_slice=slice(30.0, 90.0),
+            prefix_bytes=256,
+        )
+        try:
+            assert st_sliced.strategy != "full_fallback"
+            assert "t" in ds_sliced
+        finally:
+            ds_sliced.close()
+
+        # 3. Tail-fallback path (CCSDS without jump_info falls back to full message)
+        ds_fallback, st_fallback = await gribx.open_remote_async_with_stats(
+            "https://example.invalid/ccsds.grib2",
+            entries=ccsds_entries,
+            fetcher=_fetch_ccsds,
+            lat_slice=slice(60.0, -60.0),
+            lon_slice=slice(30.0, 90.0),
+            prefix_bytes=256,
+        )
+        try:
+            assert st_fallback.strategy == "full_fallback"
+            assert "t" in ds_fallback
+        finally:
+            ds_fallback.close()
+
+        return loop_tid
+
+    loop_tid = asyncio.run(_run())
+    for name, tids in recorded_tids.items():
+        assert tids, f"expected {name} to be called"
+        assert all(tid != loop_tid for tid in tids), f"{name} ran on event-loop thread {loop_tid}"
+
+
+def test_download_remote_grib_async_offloads_disk_io_off_event_loop(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    msg0 = _encode_msg(short_name="t", level=500, type_of_level="isobaricInhPa", seed=1)
+    msg1 = _encode_msg(short_name="t", level=850, type_of_level="isobaricInhPa", seed=2)
+    blob = msg0 + msg1
+    entries = [
+        {"offset": 0, "length": len(msg0), "shortName": "t", "typeOfLevel": "isobaricInhPa", "level": 500},
+        {
+            "offset": len(msg0),
+            "length": len(msg1),
+            "shortName": "t",
+            "typeOfLevel": "isobaricInhPa",
+            "level": 850,
+        },
+    ]
+
+    recorded_tids: dict[str, list[int]] = {
+        "makedirs": [],
+        "write_batch": [],
+        "flush": [],
+        "fsync": [],
+        "replace": [],
+    }
+    orig_makedirs = os.makedirs
+    orig_write_items = gribx_remote._write_coalesced_chunk_items
+    orig_fdopen = os.fdopen
+    orig_fsync = os.fsync
+    orig_replace = os.replace
+
+    out_dir = tmp_path / "nested_async_dl"
+    out_path = out_dir / "subset.grib2"
+
+    class _TrackedFile:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def write(self, data: Any) -> int:
+            return int(self._inner.write(data))
+
+        def flush(self) -> None:
+            recorded_tids["flush"].append(threading.get_ident())
+            self._inner.flush()
+
+        def fileno(self) -> int:
+            return int(self._inner.fileno())
+
+        def close(self) -> None:
+            self._inner.close()
+
+    def _wrap_makedirs(name: Any, *args: Any, **kwargs: Any) -> Any:
+        if os.fspath(name) == str(out_dir):
+            recorded_tids["makedirs"].append(threading.get_ident())
+        return orig_makedirs(name, *args, **kwargs)
+
+    def _wrap_write_items(*args: Any, **kwargs: Any) -> int:
+        recorded_tids["write_batch"].append(threading.get_ident())
+        return orig_write_items(*args, **kwargs)
+
+    def _wrap_fdopen(fd: int, *args: Any, **kwargs: Any) -> Any:
+        return _TrackedFile(orig_fdopen(fd, *args, **kwargs))
+
+    def _wrap_fsync(fd: int) -> None:
+        recorded_tids["fsync"].append(threading.get_ident())
+        orig_fsync(fd)
+
+    def _wrap_replace(src: Any, dst: Any) -> None:
+        if os.fspath(dst) == str(out_path):
+            recorded_tids["replace"].append(threading.get_ident())
+        orig_replace(src, dst)
+
+    monkeypatch.setattr(os, "makedirs", _wrap_makedirs)
+    monkeypatch.setattr(gribx_remote, "_write_coalesced_chunk_items", _wrap_write_items)
+    monkeypatch.setattr(os, "fdopen", _wrap_fdopen)
+    monkeypatch.setattr(os, "fsync", _wrap_fsync)
+    monkeypatch.setattr(os, "replace", _wrap_replace)
+
+    async def _fetcher(_u: str, rng: tuple[int, int] | None) -> bytes:
+        if rng is None:
+            return blob
+        return blob[rng[0] : rng[1] + 1]
+
+    async def _run() -> tuple[int, dict[str, Any]]:
+        loop_tid = threading.get_ident()
+        stats = await gribx.download_remote_grib_async(
+            "https://example.invalid/dl.grib2",
+            out_path,
+            entries=entries,
+            fetcher=_fetcher,
+            validate=True,
+        )
+        return loop_tid, stats
+
+    loop_tid, stats = asyncio.run(_run())
+    assert stats["written_messages"] == 2
+    assert out_path.read_bytes() == blob
+    assert list(out_dir.glob(".gribx_dl_*.tmp")) == []
+    for name, tids in recorded_tids.items():
+        assert tids, f"expected {name} to be called"
+        assert all(tid != loop_tid for tid in tids), f"{name} ran on event-loop thread {loop_tid}"
+
+
+def test_async_remote_event_loop_heartbeat_responsiveness(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    msg0 = _encode_msg(ni=16, nj=9, short_name="t", level=500, type_of_level="isobaricInhPa", seed=1)
+    msg1 = _encode_msg(ni=16, nj=9, short_name="t", level=850, type_of_level="isobaricInhPa", seed=2)
+    blob = msg0 + msg1
+    entries = [
+        {"offset": 0, "length": len(msg0), "shortName": "t", "typeOfLevel": "isobaricInhPa", "level": 500},
+        {
+            "offset": len(msg0),
+            "length": len(msg1),
+            "shortName": "t",
+            "typeOfLevel": "isobaricInhPa",
+            "level": 850,
+        },
+    ]
+
+    orig_open_from_chunks = gribx_remote._open_from_chunks_and_slice
+    orig_write_items = gribx_remote._write_coalesced_chunk_items
+    orig_fsync = os.fsync
+
+    def _slow_open_from_chunks(*args: Any, **kwargs: Any) -> Any:
+        time.sleep(0.08)
+        return orig_open_from_chunks(*args, **kwargs)
+
+    def _slow_write_items(*args: Any, **kwargs: Any) -> int:
+        time.sleep(0.06)
+        return orig_write_items(*args, **kwargs)
+
+    def _slow_fsync(fd: int) -> None:
+        time.sleep(0.06)
+        orig_fsync(fd)
+
+    monkeypatch.setattr(gribx_remote, "_open_from_chunks_and_slice", _slow_open_from_chunks)
+    monkeypatch.setattr(gribx_remote, "_write_coalesced_chunk_items", _slow_write_items)
+    monkeypatch.setattr(os, "fsync", _slow_fsync)
+
+    async def _fetcher(_u: str, rng: tuple[int, int] | None) -> bytes:
+        await asyncio.sleep(0.002)
+        if rng is None:
+            return blob
+        return blob[rng[0] : rng[1] + 1]
+
+    async def _measure_heartbeat(coro_fn: Any) -> tuple[float, int]:
+        stop = False
+        lags_ms: list[float] = []
+
+        async def _heartbeat() -> None:
+            interval = 0.005
+            prev = time.perf_counter()
+            while not stop:
+                await asyncio.sleep(interval)
+                now = time.perf_counter()
+                lags_ms.append(max(0.0, (now - prev - interval) * 1000.0))
+                prev = now
+
+        hb = asyncio.create_task(_heartbeat())
+        try:
+            await coro_fn()
+        finally:
+            stop = True
+            await hb
+        return (max(lags_ms) if lags_ms else 0.0), len(lags_ms)
+
+    async def _run_all() -> tuple[tuple[float, int], tuple[float, int]]:
+        async def _open_concurrent() -> None:
+            dss = await asyncio.gather(
+                *(
+                    gribx.open_remote_async(
+                        "https://example.invalid/hb.grib2",
+                        entries=entries,
+                        fetcher=_fetcher,
+                    )
+                    for _ in range(3)
+                )
+            )
+            for ds in dss:
+                ds.close()
+
+        async def _download_one() -> None:
+            await gribx.download_remote_grib_async(
+                "https://example.invalid/hb.grib2",
+                tmp_path / "hb_out.grib2",
+                entries=entries,
+                fetcher=_fetcher,
+                validate=True,
+            )
+
+        open_res = await _measure_heartbeat(_open_concurrent)
+        dl_res = await _measure_heartbeat(_download_one)
+        return open_res, dl_res
+
+    (open_max_lag, open_beats), (dl_max_lag, dl_beats) = asyncio.run(_run_all())
+    # Blocking decode/fsync sleeps 60-80 ms; if offloading is reverted, max lag spikes >= 60 ms.
+    assert open_beats >= 5
+    assert open_max_lag < 45.0, f"open_remote_async stalled event loop: max_lag={open_max_lag:.1f}ms"
+    assert dl_beats >= 8
+    assert dl_max_lag < 45.0, f"download_remote_grib_async stalled event loop: max_lag={dl_max_lag:.1f}ms"
+
+
+def test_download_remote_grib_async_cancellation_cleans_up_temp_file(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    msgs = [
+        _encode_msg(short_name="t", level=500 + 50 * i, type_of_level="isobaricInhPa", seed=i + 1)
+        for i in range(3)
+    ]
+    blob = b"".join(msgs)
+    entries = []
+    off = 0
+    for i, m in enumerate(msgs):
+        entries.append(
+            {
+                "offset": off,
+                "length": len(m),
+                "shortName": "t",
+                "typeOfLevel": "isobaricInhPa",
+                "level": 500 + 50 * i,
+            }
+        )
+        off += len(m)
+
+    # 1. Cancel while awaiting the second HTTP batch after the first batch has been written.
+    out_fetch_cancel = tmp_path / "cancel_during_fetch.grib2"
+
+    async def _run_cancel_during_fetch() -> None:
+        fetch_calls = 0
+        second_fetch_started = asyncio.Event()
+
+        async def _fetcher(_u: str, rng: tuple[int, int] | None) -> bytes:
+            nonlocal fetch_calls
+            fetch_calls += 1
+            if fetch_calls == 2:
+                second_fetch_started.set()
+                await asyncio.sleep(5.0)
+            assert rng is not None
+            return blob[rng[0] : rng[1] + 1]
+
+        task = asyncio.create_task(
+            gribx.download_remote_grib_async(
+                "https://example.invalid/cancel_fetch.grib2",
+                out_fetch_cancel,
+                entries=entries,
+                fetcher=_fetcher,
+                max_gap_bytes=0,
+                max_chunk_bytes=len(msgs[0]),
+                max_concurrency=1,
+                validate=True,
+            )
+        )
+        await asyncio.wait_for(second_fetch_started.wait(), timeout=5.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(_run_cancel_during_fetch())
+    assert not out_fetch_cancel.exists()
+    assert list(tmp_path.glob(".gribx_dl_*.tmp")) == []
+
+    # 2. Cancel while a worker thread is actively writing a batch to disk.
+    out_write_cancel = tmp_path / "cancel_during_write.grib2"
+    write_entered = threading.Event()
+    allow_write_finish = threading.Event()
+    orig_write_items = gribx_remote._write_coalesced_chunk_items
+
+    def _blocking_write_items(*args: Any, **kwargs: Any) -> int:
+        write_entered.set()
+        allow_write_finish.wait(timeout=5.0)
+        return orig_write_items(*args, **kwargs)
+
+    monkeypatch.setattr(gribx_remote, "_write_coalesced_chunk_items", _blocking_write_items)
+
+    async def _run_cancel_during_write() -> None:
+        async def _fetcher(_u: str, rng: tuple[int, int] | None) -> bytes:
+            assert rng is not None
+            return blob[rng[0] : rng[1] + 1]
+
+        task = asyncio.create_task(
+            gribx.download_remote_grib_async(
+                "https://example.invalid/cancel_write.grib2",
+                out_write_cancel,
+                entries=entries,
+                fetcher=_fetcher,
+                max_gap_bytes=0,
+                max_chunk_bytes=len(msgs[0]),
+                max_concurrency=1,
+                validate=True,
+            )
+        )
+        while not write_entered.is_set():
+            await asyncio.sleep(0.005)
+        task.cancel()
+        await asyncio.sleep(0.01)
+        allow_write_finish.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(_run_cancel_during_write())
+    assert not out_write_cancel.exists()
+    assert list(tmp_path.glob(".gribx_dl_*.tmp")) == []
