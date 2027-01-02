@@ -3009,6 +3009,14 @@ def _open_from_chunks_and_slice(
     return _apply_region_isel(ds, lat_slice, lon_slice, first_info["grid_coords"], first_info["meta"])
 
 
+def _missing_sidecar_error(url: str, last_err: Exception) -> FileNotFoundError:
+    return FileNotFoundError(
+        f"No .idx or .index sidecar found for {url!r} ({type(last_err).__name__}: {last_err}). "
+        "Pass header_probe=True to discover GRIB headers via byte-range probing, "
+        "or pass index_url=... to specify an explicit sidecar URL."
+    )
+
+
 def _is_missing_index_error(exc: Exception) -> bool:
     if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
         return False
@@ -4114,7 +4122,7 @@ def _resolve_remote_entries_sync(
             )
         else:
             assert last_err is not None
-            raise last_err
+            raise _missing_sidecar_error(url, last_err) from last_err
 
     if observed_total[0] is None and any(e.get("length") is None for e in raw_entries):
         observed_total[0] = _probe_content_length_sync(
@@ -4214,7 +4222,7 @@ async def _resolve_remote_entries_async(
             )
         else:
             assert last_err is not None
-            raise last_err
+            raise _missing_sidecar_error(url, last_err) from last_err
 
     if observed_total[0] is None and any(e.get("length") is None for e in raw_entries):
         if session is not None and fetcher is None:
@@ -8617,6 +8625,20 @@ def _meta_matches_filter_keys(meta: Mapping[str, Any], filter_by_keys: Mapping[s
     return True
 
 
+def _copy_grid_spec(spec: Mapping[str, Any]) -> dict[str, Any]:
+    copied: dict[str, Any] = {}
+    for key, val in spec.items():
+        if isinstance(val, dict):
+            copied[key] = dict(val)
+        elif isinstance(val, list):
+            copied[key] = list(val)
+        elif hasattr(val, "copy") and callable(val.copy):
+            copied[key] = val.copy()
+        else:
+            copied[key] = val
+    return copied
+
+
 class RemoteGribIndex:
     """Lazy byte-range-backed duck-typed ``GribIndex`` for remote URLs and seekable streams."""
 
@@ -8646,6 +8668,8 @@ class RemoteGribIndex:
         self._metas: list[dict[str, Any]] | None = metas
         self._grid_prefixes: dict[str, tuple[bytes, int]] = dict(grid_prefixes or {})
         self._grid_coords_cache: dict[str, dict[str, Any]] = {}
+        self._grid_spec_cache: dict[tuple[str, bool], dict[str, Any]] = {}
+        self._msg_grid_keys: dict[int, str] = {}
         self._cache_lock = threading.Lock()
         self._max_prefix_cache_entries = max(0, int(max_prefix_cache_entries))
         self._max_prefix_cache_bytes = max(0, int(max_prefix_cache_bytes))
@@ -8750,6 +8774,74 @@ class RemoteGribIndex:
                 return existing
             self._grid_coords_cache[grid_key] = coords
         return coords
+
+    def grid_spec(self, index: int = 0, include_coords: bool = False) -> dict[str, Any]:
+        idx = int(index)
+        n_entries = len(self._entries)
+        if idx < 0 or idx >= n_entries:
+            raise IndexError(f"submessage index {idx} out of range (len={n_entries})")
+        include_coords_flag = bool(include_coords)
+        meta: dict[str, Any] | None = self._metas[idx] if self._metas is not None else None
+        grid_key: str | None = (
+            normalize_usable_grid_md5(meta.get("md5GridSection")) or f"msg_{idx}"
+            if meta is not None
+            else None
+        )
+        with self._cache_lock:
+            if grid_key is None:
+                grid_key = self._msg_grid_keys.get(idx)
+            if grid_key is not None:
+                cached = self._grid_spec_cache.get((grid_key, include_coords_flag))
+                if cached is not None:
+                    return _copy_grid_spec(cached)
+                prefix_entry = self._grid_prefixes.get(grid_key)
+            else:
+                prefix_entry = None
+        if prefix_entry is not None:
+            hdr, sub = prefix_entry
+        else:
+            msg_pref = self._get_msg_prefix(idx)
+            if msg_pref is not None:
+                hdr = msg_pref
+                sub = self._entries[idx][2]
+            else:
+                off, ln, sub = self._entries[idx]
+                src = self._require_source()
+                hdr = src.read_range(off, min(ln, _DEFAULT_LAZY_HEADER_PROBE_BYTES))
+                info_hdr, hdr = _inspect_header_prefix_full(
+                    hdr,
+                    off,
+                    sub_index=sub,
+                    prefer_local=self._prefer_local,
+                    defs_list=self._defs_list,
+                    fetch_extra=src.read_range,
+                    total_file_bytes=off + ln,
+                )
+                if meta is None:
+                    meta = dict(info_hdr["meta"])
+                    grid_key = normalize_usable_grid_md5(meta.get("md5GridSection")) or f"msg_{idx}"
+        want_coords = include_coords_flag and (meta is None or meta.get("gridType") == "triangular_grid")
+        info = _gribx_rs.inspect_grib_prefix(
+            hdr,
+            prefer_local=self._prefer_local,
+            definitions_path=self._defs_list,
+            include_coords=want_coords,
+            sub_index=sub,
+            include_grid_spec=True,
+        )
+        if grid_key is None:
+            meta_info = info["meta"]
+            grid_key = normalize_usable_grid_md5(meta_info.get("md5GridSection")) or f"msg_{idx}"
+        spec = dict(info["grid_spec"])
+        cache_key = (grid_key, include_coords_flag)
+        with self._cache_lock:
+            self._msg_grid_keys[idx] = grid_key
+            self._grid_prefixes.setdefault(grid_key, (hdr, sub))
+            existing = self._grid_spec_cache.get(cache_key)
+            if existing is not None:
+                return _copy_grid_spec(existing)
+            self._grid_spec_cache[cache_key] = spec
+        return _copy_grid_spec(spec)
 
     def raw_message_bytes(self, idx: int) -> bytes:
         off, ln, _ = self._entries[idx]
@@ -9113,11 +9205,11 @@ class RemoteGribIndex:
         if raw_pts.dtype == np.dtype(bool) or (
             raw_pts.size > 0 and not np.issubdtype(raw_pts.dtype, np.integer)
         ):
-            raise TypeError("flat_indices entries must be integers")
+            raise TypeError("point_indices entries must be integers")
         pts_arr = raw_pts.astype(np.int64, copy=False)
         if pts_arr.size > 0 and int(np.min(pts_arr)) < 0:
             bad = int(pts_arr[pts_arr < 0][0])
-            raise ValueError(f"flat_indices entries must be non-negative, got {bad}")
+            raise ValueError(f"point_indices entries must be non-negative, got {bad}")
 
         n_out = int(pts_arr.size)
         if n_out == 0:
@@ -9155,6 +9247,12 @@ class RemoteGribIndex:
             close_fn = getattr(src, "close", None)
             if callable(close_fn):
                 close_fn()
+
+    def __enter__(self) -> RemoteGribIndex:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
 
 
 def open_remote_grib_index(

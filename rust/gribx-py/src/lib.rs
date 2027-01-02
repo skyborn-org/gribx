@@ -13652,7 +13652,11 @@ fn probe_prefix_needed_bytes(
 }
 
 #[pyfunction]
-#[pyo3(signature = (prefix_bytes, prefer_local=false, definitions_path=None, include_coords=true, has_jump_info=false, sub_index=0))]
+#[pyo3(signature = (prefix_bytes, prefer_local=false, definitions_path=None, include_coords=true, has_jump_info=false, sub_index=0, include_grid_spec=false))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "PyO3 entry point mirrors Python inspect_grib_prefix keyword signature"
+)]
 fn inspect_grib_prefix<'py>(
     py: Python<'py>,
     prefix_bytes: &Bound<'py, PyAny>,
@@ -13661,6 +13665,7 @@ fn inspect_grib_prefix<'py>(
     include_coords: bool,
     has_jump_info: bool,
     sub_index: usize,
+    include_grid_spec: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let mut owners = Vec::with_capacity(1);
     let send_prefix = extract_bytes_slice(prefix_bytes, &mut owners)?;
@@ -13693,6 +13698,18 @@ fn inspect_grib_prefix<'py>(
         out.set_item("grid_coords", coords_dict)?;
     } else {
         out.set_item("grid_coords", py.None())?;
+    }
+    if include_grid_spec {
+        let spec = grid_spec_to_pydict(py, &meta)?;
+        if include_coords && meta.grid.grid_type == "triangular_grid" {
+            if let Some(ExtendedGridInfo::Triangular(t)) = meta.grid.ext.as_deref() {
+                if let Ok((lats, lons)) = t.latlons() {
+                    spec.set_item("latitudes", PyArray1::from_vec(py, lats))?;
+                    spec.set_item("longitudes", PyArray1::from_vec(py, lons))?;
+                }
+            }
+        }
+        out.set_item("grid_spec", spec)?;
     }
     out.set_item("data_sec_offset", data_sec_offset)?;
     out.set_item("msg_len", msg_len)?;
