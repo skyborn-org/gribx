@@ -41,7 +41,7 @@ from collections.abc import (
     Sized,
 )
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeVar, runtime_checkable
 
 from . import _gribx_rs
 from ._defs import defs_list_or_none
@@ -431,10 +431,137 @@ def _effective_timeout(connect_timeout: float, read_timeout: float) -> float:
     return max(1e-3, min(float(connect_timeout), float(read_timeout)))
 
 
+_ALLOWED_HTTP_SCHEMES = frozenset({"http", "https"})
+_HOST_HEADER_SET = frozenset({"host"})
+_SENSITIVE_REDIRECT_HEADERS = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "x-amz-security-token",
+        "x-amz-date",
+        "x-amz-content-sha256",
+    }
+)
+_PROVIDER_RESIGN_STRIP_HEADERS = _SENSITIVE_REDIRECT_HEADERS | _HOST_HEADER_SET
+
+
+def _validate_http_url(url: str) -> urllib.parse.SplitResult:
+    """Validate that ``url`` uses http/https with a non-empty host and valid port."""
+    parsed = urllib.parse.urlsplit(url)
+    scheme = parsed.scheme.lower()
+    if scheme not in _ALLOWED_HTTP_SCHEMES or not parsed.netloc or not parsed.hostname:
+        raise urllib.error.URLError(
+            f"Unsupported URL scheme {parsed.scheme!r}: only http and https are allowed"
+        )
+    _ = parsed.port
+    return parsed
+
+
+def _url_origin(url: str) -> tuple[str, str, int | None]:
+    """Return normalized ``(scheme, hostname, effective_port)`` origin tuple."""
+    parsed = urllib.parse.urlsplit(url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    port = parsed.port
+    if port is None:
+        if scheme == "http":
+            port = 80
+        elif scheme == "https":
+            port = 443
+    return (scheme, host, port)
+
+
+def _is_cross_origin_or_downgrade(
+    from_origin: tuple[str, str, int | None],
+    to_origin: tuple[str, str, int | None],
+) -> bool:
+    """Return True when redirecting across origins or downgrading https -> http."""
+    if from_origin[0] == "https" and to_origin[0] == "http":
+        return True
+    return from_origin != to_origin
+
+
+def _strip_headers(headers: MutableMapping[str, str], names_lower: frozenset[str]) -> None:
+    """Remove all keys matching ``names_lower`` case-insensitively."""
+    for key in [k for k in headers if k.lower() in names_lower]:
+        del headers[key]
+
+
+class _SafeHTTPRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """HTTPRedirectHandler restricted to http/https that strips auth on cross-origin or downgrade."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: http.client.HTTPMessage,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        try:
+            _validate_http_url(newurl)
+        except (urllib.error.URLError, ValueError) as exc:
+            raise urllib.error.HTTPError(
+                newurl,
+                code,
+                f"{msg} - Redirection to url '{newurl}' is not allowed",
+                headers,
+                fp,
+            ) from exc
+
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+
+        orig_origin = _url_origin(req.full_url)
+        new_origin = _url_origin(newurl)
+        if orig_origin != new_origin:
+            _strip_headers(new_req.headers, _HOST_HEADER_SET)
+            _strip_headers(new_req.unredirected_hdrs, _HOST_HEADER_SET)
+
+        state = getattr(req, "_gribx_redirect_state", None)
+        was_suppressed = bool(getattr(req, "_gribx_auth_suppressed", False)) or bool(
+            isinstance(state, dict) and state.get("auth_suppressed")
+        )
+        suppressed = was_suppressed or _is_cross_origin_or_downgrade(orig_origin, new_origin)
+        if isinstance(state, dict):
+            state["auth_suppressed"] = suppressed
+            if suppressed:
+                state["header_provider"] = None
+            new_req._gribx_redirect_state = state  # type: ignore[attr-defined]
+        new_req._gribx_auth_suppressed = suppressed  # type: ignore[attr-defined]
+
+        if suppressed:
+            _strip_headers(new_req.headers, _SENSITIVE_REDIRECT_HEADERS)
+            _strip_headers(new_req.unredirected_hdrs, _SENSITIVE_REDIRECT_HEADERS)
+        elif isinstance(state, dict) and state.get("header_provider") is not None:
+            provider = state["header_provider"]
+            _strip_headers(new_req.headers, _PROVIDER_RESIGN_STRIP_HEADERS)
+            _strip_headers(new_req.unredirected_hdrs, _PROVIDER_RESIGN_STRIP_HEADERS)
+            base_hdrs = {k: v for k, v in new_req.headers.items()}
+            signed = provider(new_req.get_method(), newurl, base_hdrs)
+            for k, v in signed.items():
+                new_req.add_header(str(k), str(v))
+        return new_req
+
+
 def _build_opener(allow_env_proxy: bool) -> urllib.request.OpenerDirector:
-    if allow_env_proxy:
-        return urllib.request.build_opener()
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    opener = urllib.request.OpenerDirector()
+    handlers: list[urllib.request.BaseHandler] = [
+        urllib.request.ProxyHandler() if allow_env_proxy else urllib.request.ProxyHandler({}),
+        urllib.request.UnknownHandler(),
+        urllib.request.HTTPHandler(),
+        urllib.request.HTTPDefaultErrorHandler(),
+        _SafeHTTPRedirectHandler(),
+        urllib.request.HTTPErrorProcessor(),
+    ]
+    if hasattr(http.client, "HTTPSConnection"):
+        handlers.append(urllib.request.HTTPSHandler())
+    for handler in handlers:
+        opener.add_handler(handler)
+    return opener
 
 
 def _rewrite_s3_region_redirect(
@@ -447,7 +574,7 @@ def _rewrite_s3_region_redirect(
     if headers.get("location"):
         return None
     region = (headers.get("x-amz-bucket-region") or "").strip()
-    if not region:
+    if not region or not all(ch.isascii() and (ch.isalnum() or ch == "-") for ch in region):
         return None
     parsed = urllib.parse.urlsplit(url)
     host = parsed.hostname or ""
@@ -611,6 +738,9 @@ class _HttpKeepAliveClient:
         retry_backoff: float = _DEFAULT_RETRY_BACKOFF,
     ) -> tuple[bytes, int, dict[str, str]]:
         current_url = self._apply_cached_redirect(resolve_remote_url(url))
+        _validate_http_url(current_url)
+        current_origin = _url_origin(current_url)
+        auth_suppressed = False
         retries = max(0, int(max_retries))
         s3_redirected = False
         redirect_count = 0
@@ -619,126 +749,148 @@ class _HttpKeepAliveClient:
         while True:
             use_opener = self.allow_env_proxy
             if not use_opener:
-                parsed = urllib.parse.urlsplit(current_url)
+                parsed = _validate_http_url(current_url)
                 scheme = parsed.scheme.lower()
-                if scheme in ("http", "https") and parsed.netloc:
-                    path = parsed.path or "/"
-                    if parsed.query:
-                        path = f"{path}?{parsed.query}"
-                    headers: dict[str, str] = {"Connection": "keep-alive"}
-                    if byte_range is not None:
-                        headers["Range"] = f"bytes={byte_range[0]}-{byte_range[1]}"
-                    if self._header_provider is not None:
-                        signed = self._header_provider(method, current_url, headers)
-                        headers.update({str(k): str(v) for k, v in signed.items()})
-                    key = (scheme, parsed.netloc)
-                    for sock_try in range(2):
-                        with self._conns_lock:
-                            if self._closed:
-                                raise RuntimeError("HTTP keep-alive client is closed")
-                            conn = self._conns.get(key)
-                            reused_conn = conn is not None
-                            if conn is None:
-                                cls = (
-                                    http.client.HTTPSConnection
-                                    if scheme == "https"
-                                    else http.client.HTTPConnection
-                                )
-                                conn = cls(parsed.netloc, timeout=self.timeout)
-                                self._conns[key] = conn
-                        try:
-                            conn.request(method, path, headers=headers)
-                            resp = conn.getresponse()
-                            status = resp.status
-                            resp_headers = {k.lower(): v for k, v in resp.getheaders()}
-                            body = b"" if method == "HEAD" else resp.read()
-                            if resp.will_close:
-                                self._drop_conn(key, conn)
+                path = parsed.path or "/"
+                if parsed.query:
+                    path = f"{path}?{parsed.query}"
+                headers: dict[str, str] = {"Connection": "keep-alive"}
+                if byte_range is not None:
+                    headers["Range"] = f"bytes={byte_range[0]}-{byte_range[1]}"
+                if not auth_suppressed and self._header_provider is not None:
+                    signed = self._header_provider(method, current_url, headers)
+                    headers.update({str(k): str(v) for k, v in signed.items()})
+                if auth_suppressed:
+                    _strip_headers(headers, _SENSITIVE_REDIRECT_HEADERS)
+                key = (scheme, parsed.netloc)
+                for sock_try in range(2):
+                    with self._conns_lock:
+                        if self._closed:
+                            raise RuntimeError("HTTP keep-alive client is closed")
+                        conn = self._conns.get(key)
+                        reused_conn = conn is not None
+                        if conn is None:
+                            cls = (
+                                http.client.HTTPSConnection
+                                if scheme == "https"
+                                else http.client.HTTPConnection
+                            )
+                            conn = cls(parsed.netloc, timeout=self.timeout)
+                            self._conns[key] = conn
+                    try:
+                        conn.request(method, path, headers=headers)
+                        resp = conn.getresponse()
+                        status = resp.status
+                        resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+                        body = b"" if method == "HEAD" else resp.read()
+                        if resp.will_close:
+                            self._drop_conn(key, conn)
 
-                            if status == 301 and not s3_redirected:
-                                rewritten = _rewrite_s3_region_redirect(current_url, status, resp_headers)
-                                if rewritten is not None:
-                                    self._remember_redirect(current_url, rewritten)
-                                    current_url = rewritten
-                                    s3_redirected = True
-                                    break
-                            if 300 <= status < 400:
-                                if status == 304:
-                                    if byte_range is not None and body:
-                                        body = body[byte_range[0] : byte_range[1] + 1]
-                                    return body, status, resp_headers
-                                location = resp_headers.get("location")
-                                if status in (301, 302, 303, 307, 308) and location:
-                                    redirect_count += 1
-                                    if redirect_count > urllib.request.HTTPRedirectHandler.max_redirections:
-                                        raise urllib.error.HTTPError(
-                                            current_url,
-                                            status,
-                                            resp.reason,
-                                            resp.headers,
-                                            io.BytesIO(body),
-                                        )
-                                    current_url = urllib.parse.urljoin(current_url, location)
-                                    if status == 303:
-                                        method = "GET"
-                                    break
-                                raise urllib.error.HTTPError(
-                                    current_url, status, resp.reason, resp.headers, io.BytesIO(body)
-                                )
-                            if status in _TRANSIENT_HTTP_STATUSES:
-                                if attempt < retries:
-                                    delay = _compute_retry_delay(attempt, retry_backoff, resp_headers)
-                                    if delay > 0.0:
-                                        time.sleep(delay)
-                                    attempt += 1
-                                    break
-                                raise urllib.error.HTTPError(
-                                    current_url, status, resp.reason, resp.headers, io.BytesIO(body)
-                                )
-                            if status >= 400:
-                                raise urllib.error.HTTPError(
-                                    current_url, status, resp.reason, resp.headers, io.BytesIO(body)
-                                )
-                            if status == 200 and "content-length" not in resp_headers and body:
-                                resp_headers["content-length"] = str(len(body))
-                            if byte_range is not None and status == 200 and body:
-                                body = body[byte_range[0] : byte_range[1] + 1]
-                            return body, status, resp_headers
-                        except urllib.error.HTTPError:
+                        if status == 301 and not s3_redirected:
+                            rewritten = _rewrite_s3_region_redirect(current_url, status, resp_headers)
+                            if rewritten is not None:
+                                self._remember_redirect(current_url, rewritten)
+                                current_url = rewritten
+                                current_origin = _url_origin(current_url)
+                                s3_redirected = True
+                                break
+                        if 300 <= status < 400:
+                            if status == 304:
+                                if byte_range is not None and body:
+                                    body = body[byte_range[0] : byte_range[1] + 1]
+                                return body, status, resp_headers
+                            location = resp_headers.get("location")
+                            if status in (301, 302, 303, 307, 308) and location:
+                                redirect_count += 1
+                                if redirect_count > urllib.request.HTTPRedirectHandler.max_redirections:
+                                    raise urllib.error.HTTPError(
+                                        current_url,
+                                        status,
+                                        resp.reason,
+                                        resp.headers,
+                                        io.BytesIO(body),
+                                    )
+                                next_url = urllib.parse.urljoin(current_url, location.strip())
+                                try:
+                                    _validate_http_url(next_url)
+                                except (urllib.error.URLError, ValueError) as exc:
+                                    raise urllib.error.HTTPError(
+                                        next_url,
+                                        status,
+                                        f"{resp.reason} - Redirection to url {next_url!r} is not allowed",
+                                        resp.headers,
+                                        io.BytesIO(body),
+                                    ) from exc
+                                next_origin = _url_origin(next_url)
+                                if _is_cross_origin_or_downgrade(current_origin, next_origin):
+                                    auth_suppressed = True
+                                current_origin = next_origin
+                                current_url = next_url
+                                if status == 303:
+                                    method = "GET"
+                                break
+                            raise urllib.error.HTTPError(
+                                current_url, status, resp.reason, resp.headers, io.BytesIO(body)
+                            )
+                        if status in _TRANSIENT_HTTP_STATUSES:
+                            if attempt < retries:
+                                delay = _compute_retry_delay(attempt, retry_backoff, resp_headers)
+                                if delay > 0.0:
+                                    time.sleep(delay)
+                                attempt += 1
+                                break
+                            raise urllib.error.HTTPError(
+                                current_url, status, resp.reason, resp.headers, io.BytesIO(body)
+                            )
+                        if status >= 400:
+                            raise urllib.error.HTTPError(
+                                current_url, status, resp.reason, resp.headers, io.BytesIO(body)
+                            )
+                        if status == 200 and "content-length" not in resp_headers and body:
+                            resp_headers["content-length"] = str(len(body))
+                        if byte_range is not None and status == 200 and body:
+                            body = body[byte_range[0] : byte_range[1] + 1]
+                        return body, status, resp_headers
+                    except urllib.error.HTTPError:
+                        raise
+                    except TimeoutError:
+                        self._drop_conn(key, conn)
+                        raise
+                    except (http.client.HTTPException, OSError) as exc:
+                        self._drop_conn(key, conn)
+                        if isinstance(exc, socket.gaierror):
                             raise
-                        except TimeoutError:
-                            self._drop_conn(key, conn)
+                        if isinstance(exc, ssl.SSLError):
+                            if isinstance(exc, ssl.SSLEOFError) and reused_conn and sock_try == 0:
+                                continue
                             raise
-                        except (http.client.HTTPException, OSError) as exc:
-                            self._drop_conn(key, conn)
-                            if isinstance(exc, socket.gaierror):
-                                raise
-                            if isinstance(exc, ssl.SSLError):
-                                if isinstance(exc, ssl.SSLEOFError) and reused_conn and sock_try == 0:
-                                    continue
-                                raise
-                            if sock_try == 1:
-                                if _is_transient_transport_error(exc) and attempt < retries:
-                                    delay = _compute_retry_delay(attempt, retry_backoff)
-                                    if delay > 0.0:
-                                        time.sleep(delay)
-                                    attempt += 1
-                                    break
-                                raise
-                    if not use_opener:
-                        continue
-                else:
-                    use_opener = True
+                        if sock_try == 1:
+                            if _is_transient_transport_error(exc) and attempt < retries:
+                                delay = _compute_retry_delay(attempt, retry_backoff)
+                                if delay > 0.0:
+                                    time.sleep(delay)
+                                attempt += 1
+                                break
+                            raise
+                if not use_opener:
+                    continue
 
             if self._opener is None:
                 self._opener = _build_opener(self.allow_env_proxy)
             headers_fb: dict[str, str] = {}
             if byte_range is not None:
                 headers_fb["Range"] = f"bytes={byte_range[0]}-{byte_range[1]}"
-            if self._header_provider is not None:
+            if not auth_suppressed and self._header_provider is not None:
                 signed_fb = self._header_provider(method, current_url, headers_fb)
                 headers_fb.update({str(k): str(v) for k, v in signed_fb.items()})
+            if auth_suppressed:
+                _strip_headers(headers_fb, _SENSITIVE_REDIRECT_HEADERS)
+            redirect_state: dict[str, Any] = {
+                "auth_suppressed": auth_suppressed,
+                "header_provider": None if auth_suppressed else self._header_provider,
+            }
             req = urllib.request.Request(current_url, headers=headers_fb, method=method)
+            req._gribx_redirect_state = redirect_state  # type: ignore[attr-defined]
             try:
                 with self._opener.open(req, timeout=self.timeout) as resp:
                     status = int(getattr(resp, "status", 200))
@@ -750,12 +902,14 @@ class _HttpKeepAliveClient:
                     body = body[byte_range[0] : byte_range[1] + 1]
                 return body, status, resp_headers
             except urllib.error.HTTPError as exc:
+                auth_suppressed = auth_suppressed or bool(redirect_state.get("auth_suppressed"))
                 err_headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
                 if exc.code == 301 and not s3_redirected:
                     rewritten = _rewrite_s3_region_redirect(current_url, 301, err_headers)
                     if rewritten is not None:
                         self._remember_redirect(current_url, rewritten)
                         current_url = rewritten
+                        current_origin = _url_origin(current_url)
                         s3_redirected = True
                         continue
                 if exc.code in _TRANSIENT_HTTP_STATUSES and attempt < retries:
@@ -768,6 +922,7 @@ class _HttpKeepAliveClient:
             except TimeoutError:
                 raise
             except (http.client.HTTPException, OSError) as exc:
+                auth_suppressed = auth_suppressed or bool(redirect_state.get("auth_suppressed"))
                 if _is_transient_transport_error(exc) and attempt < retries:
                     delay = _compute_retry_delay(attempt, retry_backoff)
                     if delay > 0.0:
@@ -940,6 +1095,48 @@ class _ThreadSafeHttpKeepAlivePool:
             client.close()
 
 
+_MapResT = TypeVar("_MapResT")
+
+
+def _read_observed_total(state_lock: threading.Lock, observed_total: list[int | None]) -> int | None:
+    with state_lock:
+        return observed_total[0]
+
+
+def _map_bounded_sync(
+    items: Sequence[Any],
+    fn: Callable[[Any], _MapResT],
+    max_workers: int,
+    *,
+    executor: concurrent.futures.ThreadPoolExecutor | None = None,
+) -> list[_MapResT]:
+    """Evaluate ``fn`` over ``items`` in bounded parallel batches while preserving order."""
+    if not items:
+        return []
+    w_size = max(1, int(max_workers))
+    if w_size <= 1 or len(items) <= 1:
+        return [fn(item) for item in items]
+
+    def _run_batch(pool: concurrent.futures.ThreadPoolExecutor) -> list[_MapResT]:
+        results: list[_MapResT] = []
+        for start in range(0, len(items), w_size):
+            chunk = items[start : start + w_size]
+            futures = [pool.submit(fn, item) for item in chunk]
+            try:
+                for fut in futures:
+                    results.append(fut.result())
+            except BaseException:
+                for fut in futures:
+                    fut.cancel()
+                raise
+        return results
+
+    if executor is not None:
+        return _run_batch(executor)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(w_size, len(items))) as pool:
+        return _run_batch(pool)
+
+
 def _fetch_coalesced_sync(
     coalesced: Sequence[Mapping[str, Any]],
     fetch_range: Callable[[tuple[int, int]], bytes],
@@ -948,32 +1145,12 @@ def _fetch_coalesced_sync(
     executor: concurrent.futures.ThreadPoolExecutor | None = None,
 ) -> list[bytes]:
     """Fetch coalesced byte ranges in bounded parallel windows while preserving input order."""
-    if not coalesced:
-        return []
-    w_size = max(1, int(window))
-    if w_size <= 1 or len(coalesced) <= 1:
-        return [fetch_range((int(cr["start"]), int(cr["end_inclusive"]))) for cr in coalesced]
-
-    def _run_windows(pool: concurrent.futures.ThreadPoolExecutor) -> list[bytes]:
-        buffers: list[bytes] = []
-        for w_start in range(0, len(coalesced), w_size):
-            window_items = coalesced[w_start : w_start + w_size]
-            futures = [
-                pool.submit(fetch_range, (int(cr["start"]), int(cr["end_inclusive"]))) for cr in window_items
-            ]
-            try:
-                for fut in futures:
-                    buffers.append(fut.result())
-            except BaseException:
-                for fut in futures:
-                    fut.cancel()
-                raise
-        return buffers
-
-    if executor is not None:
-        return _run_windows(executor)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(w_size, len(coalesced))) as pool:
-        return _run_windows(pool)
+    return _map_bounded_sync(
+        coalesced,
+        lambda cr: fetch_range((int(cr["start"]), int(cr["end_inclusive"]))),
+        window,
+        executor=executor,
+    )
 
 
 def _maybe_apply_s3_redirect(
@@ -1014,6 +1191,7 @@ def _fetch_http_sync_with_meta(
         new_netloc = redirect_cache.get(parsed.netloc)
         if new_netloc:
             current_url = urllib.parse.urlunsplit(("https", new_netloc, parsed.path, parsed.query, ""))
+    _validate_http_url(current_url)
     timeout = _effective_timeout(connect_timeout, read_timeout)
     headers: dict[str, str] = {}
     if byte_range is not None:
@@ -1375,6 +1553,7 @@ async def _fetch_session_async_with_meta(
         new_netloc = redirect_cache.get(parsed.netloc)
         if new_netloc:
             current_url = urllib.parse.urlunsplit(("https", new_netloc, parsed.path, parsed.query, ""))
+    _validate_http_url(current_url)
     headers = {"Range": f"bytes={byte_range[0]}-{byte_range[1]}"} if byte_range is not None else {}
     retries = max(0, int(max_retries))
     s3_redirected = False
@@ -3519,11 +3698,26 @@ def _probe_remote_index_sync_impl(
     get_total_bytes: Callable[[], int | None],
     prefer_local: bool,
     defs_list: list[str] | None,
+    max_concurrency: int = 1,
+    executor: concurrent.futures.ThreadPoolExecutor | None = None,
 ) -> tuple[list[dict[str, Any]], int | None]:
     stride_bytes, probe_bytes, max_probe_messages = _validate_probe_args(
         stride_bytes, probe_bytes, max_probe_messages
     )
+    eff_workers = max(1, int(max_concurrency))
+    owned_executor: concurrent.futures.ThreadPoolExecutor | None = None
     probed_by_slot: dict[int, dict[str, Any]] = {}
+
+    def run_batch(fn: Callable[[int], _MapResT], items: Sequence[int]) -> list[_MapResT]:
+        nonlocal owned_executor
+        if not items or eff_workers <= 1 or len(items) <= 1:
+            return [fn(item) for item in items]
+        pool = executor
+        if pool is None:
+            if owned_executor is None:
+                owned_executor = concurrent.futures.ThreadPoolExecutor(max_workers=eff_workers)
+            pool = owned_executor
+        return _map_bounded_sync(items, fn, eff_workers, executor=pool)
 
     def fetch_window(off: int, length: int) -> bytes:
         tot = get_total_bytes()
@@ -3549,7 +3743,6 @@ def _probe_remote_index_sync_impl(
                     off = off + pad
                     hdr = hdr[pad:]
                     if len(hdr) < probe_bytes:
-                        tot = get_total_bytes()
                         extra = fetch_window(off + len(hdr), probe_bytes - len(hdr))
                         if extra:
                             hdr = hdr + extra
@@ -3571,161 +3764,182 @@ def _probe_remote_index_sync_impl(
         )
         return entry, hdr
 
-    entry0, hdr0 = probe_at(0, 0)
-    if entry0 is None:
-        raise ValueError(f"empty remote GRIB object at {url!r}")
-    probed_by_slot[0] = entry0
-    msg0_len = int(entry0["length"])
-    total_bytes = get_total_bytes()
+    try:
+        entry0, hdr0 = probe_at(0, 0)
+        if entry0 is None:
+            raise ValueError(f"empty remote GRIB object at {url!r}")
+        probed_by_slot[0] = entry0
+        msg0_len = int(entry0["length"])
+        total_bytes = get_total_bytes()
 
-    if total_bytes is not None and msg0_len == total_bytes:
-        return [entry0], total_bytes
+        if total_bytes is not None and msg0_len == total_bytes:
+            return [entry0], total_bytes
 
-    fixed_stride: int | None = None
-    n_slots: int | None = None
+        fixed_stride: int | None = None
+        n_slots: int | None = None
 
-    if isinstance(stride_bytes, int):
-        if msg0_len > stride_bytes:
-            raise ValueError(f"message 0 length ({msg0_len}) exceeds fixed stride_bytes ({stride_bytes})")
-        fixed_stride = stride_bytes
-        if total_bytes is not None:
-            if total_bytes % fixed_stride != 0:
-                raise ValueError(
-                    f"total_file_bytes ({total_bytes}) is not divisible by stride_bytes ({fixed_stride})"
-                )
-            n_slots = total_bytes // fixed_stride
-            for s_idx in sorted({idx for idx in (1, n_slots // 2, n_slots - 1) if 0 < idx < n_slots}):
-                magic = fetch_window(s_idx * fixed_stride, 4)
-                if magic != b"GRIB":
-                    raise ValueError(f"expected GRIB magic at slot {s_idx} (offset {s_idx * fixed_stride})")
-    elif stride_bytes == "auto" and total_bytes is not None:
-        tail0 = hdr0[msg0_len:] if len(hdr0) > msg0_len else b""
-        if len(tail0) < 4:
-            tail0 = fetch_window(msg0_len, 4096)
-        pad_idx = tail0.find(b"GRIB")
-        if pad_idx != -1 and all(b == 0 for b in tail0[:pad_idx]):
-            cand = msg0_len + pad_idx
-            if cand > 0 and total_bytes % cand == 0:
-                n_cand = total_bytes // cand
-                anchors_ok = True
-                for s_idx in sorted({idx for idx in (1, n_cand // 2, n_cand - 1) if 0 < idx < n_cand}):
-                    if fetch_window(s_idx * cand, 4) != b"GRIB":
-                        anchors_ok = False
-                        break
-                if anchors_ok:
-                    fixed_stride = cand
-                    n_slots = n_cand
-
-    if fixed_stride is not None:
-        if n_slots is None:
-            # No total_bytes exposed (e.g. custom headerless fetcher): probe sequentially by stride
-            entries = [entry0]
-            for s_idx in range(1, max_probe_messages):
-                ent, _ = probe_at(s_idx * fixed_stride, s_idx)
-                if ent is None:
-                    break
-                if int(ent["length"]) > fixed_stride:
+        if isinstance(stride_bytes, int):
+            if msg0_len > stride_bytes:
+                raise ValueError(f"message 0 length ({msg0_len}) exceeds fixed stride_bytes ({stride_bytes})")
+            stride_val = stride_bytes
+            fixed_stride = stride_val
+            if total_bytes is not None:
+                if total_bytes % stride_val != 0:
                     raise ValueError(
-                        f"slot {s_idx} length ({ent['length']}) exceeds stride_bytes ({fixed_stride})"
+                        f"total_file_bytes ({total_bytes}) is not divisible by stride_bytes ({stride_val})"
                     )
-                entries.append(ent)
-            return entries, get_total_bytes()
+                n_slots = total_bytes // stride_val
+                check_slots = sorted({idx for idx in (1, n_slots // 2, n_slots - 1) if 0 < idx < n_slots})
+                if check_slots:
+                    magics = run_batch(lambda idx: fetch_window(idx * stride_val, 4), check_slots)
+                    for s_idx, magic in zip(check_slots, magics):
+                        if magic != b"GRIB":
+                            raise ValueError(
+                                f"expected GRIB magic at slot {s_idx} (offset {s_idx * stride_val})"
+                            )
+        elif stride_bytes == "auto" and total_bytes is not None:
+            tail0 = hdr0[msg0_len:] if len(hdr0) > msg0_len else b""
+            if len(tail0) < 4:
+                tail0 = fetch_window(msg0_len, 4096)
+            pad_idx = tail0.find(b"GRIB")
+            if pad_idx != -1 and all(b == 0 for b in tail0[:pad_idx]):
+                cand = msg0_len + pad_idx
+                if cand > 0 and total_bytes % cand == 0:
+                    n_cand = total_bytes // cand
+                    check_slots = sorted({idx for idx in (1, n_cand // 2, n_cand - 1) if 0 < idx < n_cand})
+                    magics = (
+                        run_batch(lambda idx: fetch_window(idx * cand, 4), check_slots) if check_slots else []
+                    )
+                    if all(m == b"GRIB" for m in magics):
+                        fixed_stride = cand
+                        n_slots = n_cand
 
-        if n_slots <= max_probe_messages:
-            entries = [entry0]
-            for s_idx in range(1, n_slots):
-                ent, _ = probe_at(s_idx * fixed_stride, s_idx)
-                assert ent is not None
-                entries.append(ent)
-            return entries, total_bytes
+        if fixed_stride is not None:
+            fs = fixed_stride
 
-        def get_slot(s_idx: int) -> dict[str, Any]:
-            cached = probed_by_slot.get(s_idx)
-            if cached is not None:
-                return cached
-            ent, _ = probe_at(s_idx * fixed_stride, s_idx)
-            if ent is None:
-                raise ValueError(f"unexpected EOF probing slot {s_idx}")
-            probed_by_slot[s_idx] = ent
-            return ent
+            def probe_slot(s_idx: int) -> tuple[dict[str, Any] | None, bytes]:
+                return probe_at(s_idx * fs, s_idx)
 
-        t0 = _regular_time_key(entry0)
-        lo = 0
-        hi = 1
-        while hi < n_slots:
-            if _regular_time_key(get_slot(hi)) != t0:
-                break
-            lo = hi
-            hi *= 2
-        if hi >= n_slots:
-            if _regular_time_key(get_slot(n_slots - 1)) == t0:
+            if n_slots is None:
+                # No total_bytes exposed (e.g. custom headerless fetcher): probe sequentially by stride
+                entries = [entry0]
+                for s_idx in range(1, max_probe_messages):
+                    ent, _ = probe_slot(s_idx)
+                    if ent is None:
+                        break
+                    if int(ent["length"]) > fs:
+                        raise ValueError(f"slot {s_idx} length ({ent['length']}) exceeds stride_bytes ({fs})")
+                    entries.append(ent)
+                return entries, get_total_bytes()
+
+            if n_slots <= max_probe_messages:
+                rest = run_batch(probe_slot, list(range(1, n_slots)))
+                entries = [entry0]
+                for ent, _ in rest:
+                    assert ent is not None
+                    entries.append(ent)
+                return entries, total_bytes
+
+            def get_slot(s_idx: int) -> dict[str, Any]:
+                cached = probed_by_slot.get(s_idx)
+                if cached is not None:
+                    return cached
+                ent, _ = probe_slot(s_idx)
+                if ent is None:
+                    raise ValueError(f"unexpected EOF probing slot {s_idx}")
+                probed_by_slot[s_idx] = ent
+                return ent
+
+            def ensure_slots(indices: Sequence[int]) -> None:
+                missing = [idx for idx in dict.fromkeys(indices) if idx not in probed_by_slot]
+                if not missing:
+                    return
+                res = run_batch(probe_slot, missing)
+                for idx, (ent, _) in zip(missing, res):
+                    if ent is None:
+                        raise ValueError(f"unexpected EOF probing slot {idx}")
+                    probed_by_slot[idx] = ent
+
+            t0 = _regular_time_key(entry0)
+            lo = 0
+            hi = 1
+            while hi < n_slots:
+                if _regular_time_key(get_slot(hi)) != t0:
+                    break
+                lo = hi
+                hi *= 2
+            if hi >= n_slots:
+                if _regular_time_key(get_slot(n_slots - 1)) == t0:
+                    raise ValueError(
+                        "cannot infer regular structure: all slots share the same time key and exceed max_probe_messages"
+                    )
+                hi = n_slots - 1
+            while lo + 1 < hi:
+                mid = (lo + hi) // 2
+                if _regular_time_key(get_slot(mid)) == t0:
+                    lo = mid
+                else:
+                    hi = mid
+            slots_per_time = hi
+            if slots_per_time <= 0 or slots_per_time >= n_slots:
+                raise ValueError(f"cannot infer regular structure with slots_per_time={slots_per_time}")
+            if n_slots % slots_per_time != 0:
                 raise ValueError(
-                    "cannot infer regular structure: all slots share the same time key and exceed max_probe_messages"
+                    f"irregular fixed-stride structure: n_slots={n_slots} not divisible by slots_per_time={slots_per_time}"
                 )
-            hi = n_slots - 1
-        while lo + 1 < hi:
-            mid = (lo + hi) // 2
-            if _regular_time_key(get_slot(mid)) == t0:
-                lo = mid
-            else:
-                hi = mid
-        slots_per_time = hi
-        if slots_per_time <= 0 or slots_per_time >= n_slots:
-            raise ValueError(f"cannot infer regular structure with slots_per_time={slots_per_time}")
-        if n_slots % slots_per_time != 0:
-            raise ValueError(
-                f"irregular fixed-stride structure: n_slots={n_slots} not divisible by slots_per_time={slots_per_time}"
+            if slots_per_time > max(max_probe_messages * 16, 4096):
+                raise ValueError(f"slots_per_time={slots_per_time} exceeds regular-structure probe budget")
+
+            ensure_slots(list(range(1, slots_per_time)))
+            template = [probed_by_slot[j] for j in range(slots_per_time)]
+            for j, ent in enumerate(template):
+                if _regular_time_key(ent) != t0:
+                    raise ValueError(f"irregular time key at slot {j} within first block")
+
+            first_b1 = get_slot(slots_per_time)
+            if (
+                _regular_var_key(first_b1) != _regular_var_key(template[0])
+                or first_b1["length"] != template[0]["length"]
+            ):
+                raise ValueError("irregular inner variable cycle at second time block")
+            predict_time = _compute_time_progression(t0, _regular_time_key(first_b1))
+
+            n_times = n_slots // slots_per_time
+            anchor_blocks = sorted({b for b in (1, 2, n_times // 2, n_times - 1) if 1 <= b < n_times})
+            anchor_inners = sorted({0, slots_per_time // 2, slots_per_time - 1})
+            ensure_slots([b * slots_per_time + j for b in anchor_blocks for j in anchor_inners])
+            for b in anchor_blocks:
+                expected_t = predict_time(b)
+                for j in anchor_inners:
+                    ent = probed_by_slot[b * slots_per_time + j]
+                    if _regular_var_key(ent) != _regular_var_key(template[j]):
+                        raise ValueError(f"irregular variable at block {b}, inner slot {j}")
+                    if _regular_time_key(ent) != expected_t:
+                        raise ValueError(f"irregular time at block {b}, inner slot {j}: {ent!r}")
+                    if ent["length"] != template[j]["length"]:
+                        raise ValueError(f"irregular message length at block {b}, inner slot {j}")
+
+            return (
+                _build_inferred_regular_entries(n_slots, fs, template, probed_by_slot, predict_time),
+                total_bytes,
             )
-        if slots_per_time > max(max_probe_messages * 16, 4096):
-            raise ValueError(f"slots_per_time={slots_per_time} exceeds regular-structure probe budget")
 
-        template: list[dict[str, Any]] = [entry0]
-        for j in range(1, slots_per_time):
-            ent = get_slot(j)
-            if _regular_time_key(ent) != t0:
-                raise ValueError(f"irregular time key at slot {j} within first block")
-            template.append(ent)
-
-        first_b1 = get_slot(slots_per_time)
-        if (
-            _regular_var_key(first_b1) != _regular_var_key(template[0])
-            or first_b1["length"] != template[0]["length"]
-        ):
-            raise ValueError("irregular inner variable cycle at second time block")
-        predict_time = _compute_time_progression(t0, _regular_time_key(first_b1))
-
-        n_times = n_slots // slots_per_time
-        anchor_blocks = sorted({b for b in (1, 2, n_times // 2, n_times - 1) if 1 <= b < n_times})
-        anchor_inners = sorted({0, slots_per_time // 2, slots_per_time - 1})
-        for b in anchor_blocks:
-            expected_t = predict_time(b)
-            for j in anchor_inners:
-                ent = get_slot(b * slots_per_time + j)
-                if _regular_var_key(ent) != _regular_var_key(template[j]):
-                    raise ValueError(f"irregular variable at block {b}, inner slot {j}")
-                if _regular_time_key(ent) != expected_t:
-                    raise ValueError(f"irregular time at block {b}, inner slot {j}: {ent!r}")
-                if ent["length"] != template[j]["length"]:
-                    raise ValueError(f"irregular message length at block {b}, inner slot {j}")
-
-        return (
-            _build_inferred_regular_entries(n_slots, fixed_stride, template, probed_by_slot, predict_time),
-            total_bytes,
-        )
-
-    # Variable-stride sequential header-hop
-    entries = [entry0]
-    offset = int(entry0["offset"]) + msg0_len
-    while len(entries) < max_probe_messages:
-        tot = get_total_bytes()
-        if tot is not None and offset >= tot:
-            break
-        ent, _ = probe_at(offset, len(entries), allow_pad_skip=True)
-        if ent is None:
-            break
-        entries.append(ent)
-        offset = int(ent["offset"]) + int(ent["length"])
-    return entries, get_total_bytes()
+        # Variable-stride sequential header-hop
+        entries = [entry0]
+        offset = int(entry0["offset"]) + msg0_len
+        while len(entries) < max_probe_messages:
+            tot = get_total_bytes()
+            if tot is not None and offset >= tot:
+                break
+            ent, _ = probe_at(offset, len(entries), allow_pad_skip=True)
+            if ent is None:
+                break
+            entries.append(ent)
+            offset = int(ent["offset"]) + int(ent["length"])
+        return entries, get_total_bytes()
+    finally:
+        if owned_executor is not None:
+            owned_executor.shutdown(wait=True)
 
 
 def probe_remote_index(
@@ -3741,15 +3955,35 @@ def probe_remote_index(
     allow_env_proxy: bool = False,
     prefer_local: bool = False,
     definitions_path: Sequence[str | os.PathLike[str]] | None = None,
+    max_concurrency: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Discover GRIB message offsets and metadata via HTTP Range header probes without sidecars."""
+    """Discover GRIB message offsets and metadata via HTTP Range header probes without sidecars.
+
+    When ``max_concurrency`` is ``None`` (default), the built-in HTTP client uses up to
+    ``8`` concurrent Range requests for fixed-stride probing, while custom synchronous
+    ``fetcher`` callables default to ``1`` (single-threaded) unless an explicit
+    ``max_concurrency >= 1`` is set.
+    """
+    eff_max_concurrency = _resolve_sync_max_concurrency(
+        max_concurrency,
+        has_custom_fetcher=fetcher is not None,
+    )
     http_client = (
-        _HttpKeepAliveClient(_effective_timeout(connect_timeout, read_timeout), allow_env_proxy)
+        _ThreadSafeHttpKeepAlivePool(
+            _effective_timeout(connect_timeout, read_timeout),
+            allow_env_proxy,
+            max_size=eff_max_concurrency,
+        )
         if fetcher is None
         else None
     )
     observed_total: list[int | None] = [None]
+    state_lock = threading.Lock()
     defs_list = defs_list_or_none(definitions_path)
+
+    def get_total_bytes() -> int | None:
+        with state_lock:
+            return observed_total[0]
 
     def fetch_obj_range(byte_range: tuple[int, int]) -> bytes:
         if fetcher is not None:
@@ -3771,7 +4005,8 @@ def probe_remote_index(
         )
         tot = _extract_total_bytes_from_headers(status, hdrs, len(body))
         if tot is not None:
-            observed_total[0] = tot
+            with state_lock:
+                observed_total[0] = tot
         return body
 
     try:
@@ -3781,9 +4016,10 @@ def probe_remote_index(
             probe_bytes=probe_bytes,
             max_probe_messages=max_probe_messages,
             fetch_obj_range=fetch_obj_range,
-            get_total_bytes=lambda: observed_total[0],
+            get_total_bytes=get_total_bytes,
             prefer_local=prefer_local,
             defs_list=defs_list,
+            max_concurrency=eff_max_concurrency,
         )
         return entries
     finally:
@@ -4149,10 +4385,13 @@ def _resolve_remote_entries_sync(
     fetch_fn: Callable[[str, tuple[int, int] | None], bytes],
     fetch_obj_range: Callable[[tuple[int, int]], bytes],
     observed_total: list[int | None],
+    max_concurrency: int = 1,
+    get_total_bytes: Callable[[], int | None] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
     idx_text_eff: str | None = None
     index_source: str
     raw_entries: list[dict[str, Any]]
+    read_total = get_total_bytes if get_total_bytes is not None else (lambda: observed_total[0])
 
     if entries is not None:
         index_source = "entries"
@@ -4173,9 +4412,10 @@ def _resolve_remote_entries_sync(
             probe_bytes=probe_bytes,
             max_probe_messages=max_probe_messages,
             fetch_obj_range=fetch_obj_range,
-            get_total_bytes=lambda: observed_total[0],
+            get_total_bytes=read_total,
             prefer_local=prefer_local,
             defs_list=defs_list,
+            max_concurrency=max_concurrency,
         )
     else:
         last_err: Exception | None = None
@@ -4198,9 +4438,10 @@ def _resolve_remote_entries_sync(
                 probe_bytes=probe_bytes,
                 max_probe_messages=max_probe_messages,
                 fetch_obj_range=fetch_obj_range,
-                get_total_bytes=lambda: observed_total[0],
+                get_total_bytes=read_total,
                 prefer_local=prefer_local,
                 defs_list=defs_list,
+                max_concurrency=max_concurrency,
             )
         else:
             assert last_err is not None
@@ -4462,7 +4703,11 @@ def open_remote(
     )
 
     http_client = (
-        _ThreadSafeHttpKeepAlivePool(_effective_timeout(connect_timeout, read_timeout), allow_env_proxy)
+        _ThreadSafeHttpKeepAlivePool(
+            _effective_timeout(connect_timeout, read_timeout),
+            allow_env_proxy,
+            max_size=eff_max_concurrency,
+        )
         if fetcher is None
         else None
     )
@@ -4522,6 +4767,8 @@ def open_remote(
             fetch_fn=fetch,
             fetch_obj_range=lambda rng: fetch(url, rng),
             observed_total=observed_total,
+            max_concurrency=eff_max_concurrency,
+            get_total_bytes=lambda: _read_observed_total(state_lock, observed_total),
         )
         is_sliced = lat_slice is not None or lon_slice is not None
         matched = [dict(e) for e in _deduplicate_matched_spans(matched_raw, include_sub_index=is_sliced)]
@@ -5114,7 +5361,11 @@ def download_remote_grib(
         raise FileExistsError(f"output path already exists: {out_path!r}")
 
     http_client = (
-        _ThreadSafeHttpKeepAlivePool(_effective_timeout(connect_timeout, read_timeout), allow_env_proxy)
+        _ThreadSafeHttpKeepAlivePool(
+            _effective_timeout(connect_timeout, read_timeout),
+            allow_env_proxy,
+            max_size=eff_max_concurrency,
+        )
         if fetcher is None
         else None
     )
@@ -5169,6 +5420,8 @@ def download_remote_grib(
             fetch_fn=fetch,
             fetch_obj_range=lambda rng: fetch(url, rng),
             observed_total=observed_total,
+            max_concurrency=eff_max_concurrency,
+            get_total_bytes=lambda: _read_observed_total(state_lock, observed_total),
         )
 
         unique_entries = _deduplicate_matched_spans(matched)
@@ -6083,6 +6336,90 @@ class GribManifestStore(MutableMapping[str, bytes]):
 
     def __len__(self) -> int:
         return len(self._iter_all_keys())
+
+    def _repr_summary(
+        self,
+    ) -> tuple[
+        list[tuple[str, bool]],
+        list[tuple[str, str]],
+        tuple[str, Sequence[str], list[tuple[str, str, str, str, str, str]], int] | None,
+        str | None,
+    ]:
+        from ._repr import MAX_PREVIEW_ROWS
+
+        if self._closed:
+            return [("CLOSED", True)], [], None, "Manifest store is closed."
+
+        n_arrays = len(self.arrays)
+        n_data = len(self._data_grid_shapes)
+        n_coords = len(self._coord_grid_shapes)
+        total_manifest_chunks = sum(len(cmap) for cmap in self.manifest.values())
+        total_missing_chunks = sum(len(keys) for keys in self.missing_chunks.values())
+
+        badges: list[tuple[str, bool]] = [
+            (f"zarr v{self.zarr_format}", False),
+            (f"{n_arrays} arrays", False),
+            (f"{total_manifest_chunks} chunks", False),
+        ]
+        if total_missing_chunks > 0:
+            badges.append((f"{total_missing_chunks} missing", False))
+
+        fields: list[tuple[str, str]] = [
+            ("zarr_format", str(self.zarr_format)),
+            ("dtype", self.dtype),
+            ("arrays", f"{n_arrays} ({n_data} data, {n_coords} coords)"),
+            ("manifest_chunks", str(total_manifest_chunks)),
+            ("missing_chunks", str(total_missing_chunks)),
+            ("decode_chunks", str(self._decode_chunks)),
+        ]
+
+        if n_arrays == 0:
+            return badges, fields, None, "(empty GribManifestStore)"
+
+        rows: list[tuple[str, str, str, str, str, str]] = []
+        for name, meta in list(self.arrays.items())[:MAX_PREVIEW_ROWS]:
+            shape = tuple(meta.get("shape", ()))
+            chunk_cfg = meta.get("chunk_grid", {}).get("configuration", {})
+            chunk_shape = tuple(chunk_cfg.get("chunk_shape", ()))
+            arr_dtype = str(meta.get("data_type", self.dtype))
+            m_cnt = len(self.manifest.get(name, {}))
+            miss_cnt = len(self.missing_chunks.get(name, ()))
+            rows.append((name, str(shape), str(chunk_shape), arr_dtype, str(m_cnt), str(miss_cnt)))
+
+        heading = (
+            f"Arrays (showing {len(rows)} of {n_arrays})" if n_arrays > len(rows) else f"Arrays ({n_arrays})"
+        )
+        table = (
+            heading,
+            ("array", "shape", "chunks", "dtype", "manifest_chunks", "missing_chunks"),
+            rows,
+            n_arrays,
+        )
+        return badges, fields, table, None
+
+    def __repr__(self) -> str:
+        from ._repr import render_text_card
+
+        badges, fields, table, empty_note = self._repr_summary()
+        return render_text_card(
+            "gribx.GribManifestStore",
+            badges=[b for b, _ in badges],
+            fields=fields,
+            table=table,
+            empty_note=empty_note,
+        )
+
+    def _repr_html_(self) -> str:
+        from ._repr import render_html_card
+
+        badges, fields, table, empty_note = self._repr_summary()
+        return render_html_card(
+            "gribx.GribManifestStore",
+            badges=badges,
+            fields=fields,
+            table=table,
+            empty_note=empty_note,
+        )
 
 
 def _wrap_zarr_v3_store(
@@ -7178,6 +7515,7 @@ def to_zarr_manifest_store(
             allow_env_proxy=allow_env_proxy,
             prefer_local=prefer_local,
             definitions_path=defs_list,
+            max_concurrency=max_concurrency,
         )
         if filter_by_keys:
             matcher = _compile_entry_matcher(filter_by_keys)
@@ -9381,6 +9719,114 @@ class RemoteGribIndex:
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
+
+    def _repr_summary(
+        self,
+    ) -> tuple[
+        str | None,
+        list[tuple[str, bool]],
+        list[tuple[str, str]],
+        tuple[str, Sequence[str], list[tuple[str, str, str, str, str, str]], int] | None,
+        str | None,
+    ]:
+        from ._repr import (
+            MAX_PREVIEW_ROWS,
+            display_path,
+            format_range_or_list,
+            format_value_list,
+            sanitize_display_url,
+        )
+
+        if self._url:
+            clean_url = sanitize_display_url(self._url)
+            subtitle = display_path(clean_url) or clean_url
+            source_label = clean_url
+        elif self._source is not None:
+            source_label = type(self._source).__name__
+            subtitle = source_label
+        else:
+            source_label = "<stream>"
+            subtitle = None
+
+        if self._source is None:
+            return subtitle, [("CLOSED", True)], [], None, "Remote index is closed."
+
+        n_msgs = len(self._entries)
+        badges: list[tuple[str, bool]] = [(f"{n_msgs} messages", False)]
+        fields: list[tuple[str, str]] = [
+            ("source", source_label),
+            ("messages", str(n_msgs)),
+        ]
+
+        if n_msgs == 0:
+            return subtitle, badges, fields, None, "(empty RemoteGribIndex)"
+
+        if self._metas is None:
+            badges.append(("lazy metadata", False))
+            fields.append(("metadata", "lazy (not cached)"))
+            return subtitle, badges, fields, None, None
+
+        editions = sorted({f"GRIB{m['edition']}" for m in self._metas if m.get("edition") is not None})
+        for ed in editions:
+            badges.append((ed, False))
+
+        short_names = sorted({str(m["shortName"]) for m in self._metas if m.get("shortName") is not None})
+        if short_names:
+            fields.append(("shortNames", format_value_list(short_names)))
+        dates = sorted({str(m["dataDate"]) for m in self._metas if m.get("dataDate") is not None})
+        if dates:
+            fields.append(("dates", format_range_or_list(dates)))
+
+        preview_rows: list[tuple[str, str, str, str, str, str]] = []
+        for idx, meta in enumerate(self._metas[:MAX_PREVIEW_ROWS]):
+            preview_rows.append(
+                (
+                    str(idx),
+                    str(meta.get("shortName", "?")),
+                    str(meta.get("typeOfLevel", "?")),
+                    str(meta.get("level", "?")),
+                    str(meta.get("dataDate", "?")),
+                    str(meta.get("endStep", meta.get("step", "?"))),
+                )
+            )
+        heading = (
+            f"Messages (showing {len(preview_rows)} of {n_msgs})"
+            if n_msgs > len(preview_rows)
+            else f"Messages ({n_msgs})"
+        )
+        table = (
+            heading,
+            ("#", "shortName", "typeOfLevel", "level", "dataDate", "endStep"),
+            preview_rows,
+            n_msgs,
+        )
+        return subtitle, badges, fields, table, None
+
+    def __repr__(self) -> str:
+        from ._repr import render_text_card
+
+        subtitle, badges, fields, table, empty_note = self._repr_summary()
+        return render_text_card(
+            "gribx.RemoteGribIndex",
+            subtitle=subtitle,
+            badges=[b for b, _ in badges],
+            fields=fields,
+            table=table,
+            empty_note=empty_note,
+        )
+
+    def _repr_html_(self) -> str:
+        from ._repr import render_html_card
+
+        subtitle, badges, fields, table, empty_note = self._repr_summary()
+        return render_html_card(
+            "gribx.RemoteGribIndex",
+            subtitle=subtitle,
+            badges=badges,
+            fields=fields,
+            table=table,
+            empty_note=empty_note,
+        )
 
 
 def open_remote_grib_index(

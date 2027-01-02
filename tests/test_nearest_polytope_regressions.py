@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import io
 import math
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -231,6 +232,12 @@ def test_polytope_filter_by_keys_source_parity(tmp_path: Path) -> None:
         ({"typeOfLevel": "isobaricInhPa", "level": [500, 850]}, 3, {"t", "u"}),
         ({"typeOfLevel": "isobaricInhPa", "level": {500, 850}}, 3, {"t", "u"}),
         ({"level:int": 500}, 2, {"t", "u"}),
+        ({"level": slice(500, 850)}, 3, {"t", "u"}),
+        ({"shortName": re.compile(r"^[tu]$")}, 3, {"t", "u"}),
+        ({"level": lambda v: int(v) >= 500}, 3, {"t", "u"}),
+        ({"level": range(500, 900, 350)}, 3, {"t", "u"}),
+        ({"bitmapPresent": False}, 4, {"t", "u", "z"}),
+        ({"shortName": "t", "level": slice(500, 850)}, 2, {"t"}),
     ]
 
     for fbk, expected_count, expected_vars in filter_cases:

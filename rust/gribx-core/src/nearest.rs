@@ -16,7 +16,7 @@ use crate::decode::{
 };
 use crate::error::DecodeError;
 use crate::grid::{
-    build_grid_coordinates, gaussian_latitudes, is_gaussian_global, normalise_longitude,
+    build_grid_coordinates, gaussian_latitudes, is_reduced_gg_global, reduced_gg_row_lat,
     GridCoordinates, GridInfo,
 };
 use crate::header::SubmessageRef;
@@ -252,40 +252,33 @@ pub fn find_nearest_candidates(
     if grid.projection.is_none() && grid.grid_type == "reduced_gg" {
         if let (Some(trunc), Some(pl)) = (grid.n, grid.pl.as_ref()) {
             let full_lats = gaussian_latitudes(trunc as usize)?;
-            let lat_first = grid.lat_first.unwrap_or(full_lats[0]);
-            let lat_last = grid.lat_last.unwrap_or(*full_lats.last().unwrap_or(&0.0));
-            let lon_first = normalise_longitude(grid.lon_first.unwrap_or(0.0));
-            let lon_last = normalise_longitude(grid.lon_last.unwrap_or(0.0));
-            let max_pl = pl.iter().copied().max().unwrap_or(0);
-            let ang_prec = grid
-                .angle_subdivisions
-                .map(|s| 1.0 / s)
-                .unwrap_or(1.0 / 1_000_000.0);
-            let total_pl: usize = pl.iter().map(|&c| c as usize).sum();
-            if is_gaussian_global(
-                lat_first, lat_last, lon_first, lon_last, max_pl, &full_lats, ang_prec,
-            ) && pl.len() <= full_lats.len()
-                && total_pl == n_points
-            {
+            if is_reduced_gg_global(grid, pl, &full_lats) {
                 let qlon_360 = query_lon.rem_euclid(360.0);
+                let i_neg = grid.i_scans_negatively;
+                let j_pos = grid.j_scans_positively;
                 let mut row_offset = 0usize;
                 for (j, &rc_u32) in pl.iter().enumerate() {
                     let row_count = rc_u32 as usize;
                     if row_count == 0 {
                         continue;
                     }
-                    let lat_j = full_lats[j];
+                    let lat_j = reduced_gg_row_lat(&full_lats, 0, j, j_pos, true);
                     let half_dlat = 0.5 * ((lat_j - query_lat) * DEG_TO_RAD);
                     let row_min_a = half_dlat.sin().powi(2);
                     if row_min_a <= collector.max_a() {
                         let dlon = 360.0 / (row_count as f64);
                         if let Some(mask) = lsm {
-                            for i in 0..row_count {
-                                let idx = row_offset + i;
+                            for i_scan in 0..row_count {
+                                let idx = row_offset + i_scan;
                                 if !mask[idx] {
                                     continue;
                                 }
-                                let lon_i = (i as f64) * dlon;
+                                let i_logical = if i_neg {
+                                    row_count - 1 - i_scan
+                                } else {
+                                    i_scan
+                                };
+                                let lon_i = (i_logical as f64) * dlon;
                                 let a = haversine_a(q_lat_rad, q_cos_lat, query_lon, lat_j, lon_i);
                                 collector.push(RawCandidate {
                                     a,
@@ -300,13 +293,18 @@ pub fn find_nearest_candidates(
                                 || (q_cos_lat * (lat_j * DEG_TO_RAD).cos()).abs()
                                     <= row_min_a * 1.0e-12;
                             if scan_full_row || (window * 2 + 1) as usize >= row_count {
-                                for i in 0..row_count {
-                                    let lon_i = (i as f64) * dlon;
+                                for i_scan in 0..row_count {
+                                    let i_logical = if i_neg {
+                                        row_count - 1 - i_scan
+                                    } else {
+                                        i_scan
+                                    };
+                                    let lon_i = (i_logical as f64) * dlon;
                                     let a =
                                         haversine_a(q_lat_rad, q_cos_lat, query_lon, lat_j, lon_i);
                                     collector.push(RawCandidate {
                                         a,
-                                        index: row_offset + i,
+                                        index: row_offset + i_scan,
                                         lat: lat_j,
                                         lon: lon_i,
                                     });
@@ -314,13 +312,19 @@ pub fn find_nearest_candidates(
                             } else {
                                 let i0 = (qlon_360 / dlon).round() as isize;
                                 for delta in -window..=window {
-                                    let i = (i0 + delta).rem_euclid(row_count as isize) as usize;
-                                    let lon_i = (i as f64) * dlon;
+                                    let i_logical =
+                                        (i0 + delta).rem_euclid(row_count as isize) as usize;
+                                    let i_scan = if i_neg {
+                                        row_count - 1 - i_logical
+                                    } else {
+                                        i_logical
+                                    };
+                                    let lon_i = (i_logical as f64) * dlon;
                                     let a =
                                         haversine_a(q_lat_rad, q_cos_lat, query_lon, lat_j, lon_i);
                                     collector.push(RawCandidate {
                                         a,
-                                        index: row_offset + i,
+                                        index: row_offset + i_scan,
                                         lat: lat_j,
                                         lon: lon_i,
                                     });

@@ -6,6 +6,7 @@ import os
 import struct
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -590,3 +591,56 @@ def test_gribwriter_write_array_and_template_file_and_eccodes_parity(tmp_path: P
     finally:
         for d in cfgrib_datasets:
             d.close()
+
+
+def test_gribwriter_progress_callback_reads_writer_state_without_deadlock(tmp_path: Path) -> None:
+    grid = _grid_meta(ni=6, nj=4)
+    metas = [{**grid, "shortName": "t", "typeOfLevel": "surface", "level": i} for i in range(4)]
+    fields = [np.full((4, 6), 270.0 + i, dtype=np.float32) for i in range(4)]
+    fields_2d = np.stack([f.ravel() for f in fields], axis=0)
+
+    seen_bytes: list[int] = []
+    seen_counts: list[int] = []
+    seen_done: list[bool] = []
+    writer_holder: list[gribx.GribWriter] = []
+
+    def _on_progress(prog: dict[str, object]) -> None:
+        w_ref = writer_holder[0]
+        seen_bytes.append(w_ref.bytes_written)
+        seen_counts.append(w_ref.message_count)
+        assert w_ref.raw_bytes_written >= 0
+        assert w_ref.compressed_bytes_written >= 0
+        _ = w_ref.closed
+        seen_done.append(bool(prog["done"]))
+
+    out_path = tmp_path / "progress_no_deadlock.grib2"
+    stop_reader = threading.Event()
+    observed_reader_bytes: list[int] = []
+
+    with gribx.GribWriter(out_path, progress=_on_progress) as w:
+        writer_holder.append(w)
+
+        def _concurrent_reader() -> None:
+            while not stop_reader.is_set():
+                observed_reader_bytes.append(w.bytes_written)
+                _ = w.message_count
+                _ = w.closed
+
+        reader = threading.Thread(target=_concurrent_reader)
+        reader.start()
+        try:
+            # 1) Non-contiguous list path -> write_batch
+            w.write_batch(fields, metas)
+            # 2) Contiguous 3D array path -> write_batch_contiguous
+            w.write_batch(np.stack(fields, axis=0), metas)
+            # 3) Direct Rust write_batch_contiguous entry point
+            w._rs.write_batch_contiguous(fields_2d, metas)
+        finally:
+            stop_reader.set()
+            reader.join()
+
+    assert len(seen_bytes) >= 4
+    assert all(b > 0 for b in seen_bytes)
+    assert seen_done[-1] is True
+    assert observed_reader_bytes == sorted(observed_reader_bytes)
+    assert len(gribx.GribIndex.open(str(out_path))) == 12

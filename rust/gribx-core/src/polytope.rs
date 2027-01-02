@@ -10,9 +10,9 @@ use crate::decode::{
 };
 use crate::error::DecodeError;
 use crate::grid::{
-    binary_search_descending_floor, build_grid_coordinates, build_regular_gg_1d,
-    build_regular_ll_1d, gaussian_latitudes, is_gaussian_global, normalise_longitude,
-    reduced_row_subarea, GridCoordinates, GridInfo,
+    build_grid_coordinates, build_regular_gg_1d, build_regular_ll_1d, find_gaussian_lat_start,
+    gaussian_latitudes, is_reduced_gg_global, normalise_longitude, reduced_gg_row_lat,
+    reduced_gg_row_lon_spec, GridCoordinates, GridInfo,
 };
 use crate::header::{GribFile, SubmessageMeta};
 use crate::healpix::{build_ring_table, nested_ix_iy_latlon, wrap_lon_360, JRLL};
@@ -766,22 +766,13 @@ fn plan_intervals_reduced_gg(
         msg: format!("{} missing pl array", grid.grid_type),
     })?;
     let full_lats = gaussian_latitudes(trunc)?;
-    let nv = grid.number_of_points;
 
     let lat_first = grid.lat_first.unwrap_or(full_lats[0]);
-    let lat_last = grid.lat_last.unwrap_or(*full_lats.last().unwrap_or(&0.0));
     let lon_first = normalise_longitude(grid.lon_first.unwrap_or(0.0));
     let lon_last = normalise_longitude(grid.lon_last.unwrap_or(0.0));
-    let max_pl = pl.iter().copied().max().unwrap_or(0);
-    let ang_prec = grid
-        .angle_subdivisions
-        .map(|s| 1.0 / s)
-        .unwrap_or(1.0 / 1_000_000.0);
-    let is_global = is_gaussian_global(
-        lat_first, lat_last, lon_first, lon_last, max_pl, &full_lats, ang_prec,
-    );
-    let global_total: usize = pl.iter().map(|&c| c as usize).sum();
-    let use_global_fast = is_global && pl.len() <= full_lats.len() && global_total == nv;
+    let use_global_fast = is_reduced_gg_global(grid, pl, &full_lats);
+    let i_neg = grid.i_scans_negatively;
+    let j_pos = grid.j_scans_positively;
 
     let mut ranges = Vec::new();
     let mut out_lats = Vec::new();
@@ -797,7 +788,7 @@ fn plan_intervals_reduced_gg(
             if row_count == 0 {
                 continue;
             }
-            let lat_j = full_lats[j];
+            let lat_j = reduced_gg_row_lat(&full_lats, 0, j, j_pos, true);
             if lat_j < lat_min - COORD_EPS || lat_j > lat_max + COORD_EPS {
                 row_offset += row_count;
                 continue;
@@ -813,17 +804,22 @@ fn plan_intervals_reduced_gg(
 
             for &(a, b) in &iv_buf {
                 if b >= 360.0 - COORD_EPS && row_count > 0 && lon_in_intervals(0.0, &iv_buf) {
-                    row_selected_idx.push(0);
+                    row_selected_idx.push(if i_neg { row_count - 1 } else { 0 });
                 }
                 let i_lo =
                     (((a - COORD_EPS) / dlon).floor() as isize - 1).clamp(0, row_count as isize);
                 let i_hi = (((b + COORD_EPS) / dlon).ceil() as isize + 1)
                     .clamp(-1, row_count as isize - 1);
                 if i_lo <= i_hi {
-                    for i in (i_lo as usize)..=(i_hi as usize) {
-                        let lon_i = (i as f64) * 360.0 / rc_f;
+                    for i_logical in (i_lo as usize)..=(i_hi as usize) {
+                        let lon_i = (i_logical as f64) * 360.0 / rc_f;
                         if lon_in_intervals(lon_i, &iv_buf) {
-                            row_selected_idx.push(i);
+                            let i_scan = if i_neg {
+                                row_count - 1 - i_logical
+                            } else {
+                                i_logical
+                            };
+                            row_selected_idx.push(i_scan);
                         }
                     }
                 }
@@ -845,9 +841,14 @@ fn plan_intervals_reduced_gg(
                 }
                 push_coalesced_range(&mut ranges, row_offset + s, e - s + 1);
                 if include_coords {
-                    for i in s..=e {
+                    for i_scan in s..=e {
+                        let i_logical = if i_neg {
+                            row_count - 1 - i_scan
+                        } else {
+                            i_scan
+                        };
                         out_lats.push(lat_j);
-                        out_lons.push((i as f64) * 360.0 / rc_f);
+                        out_lons.push((i_logical as f64) * 360.0 / rc_f);
                     }
                 }
                 k += 1;
@@ -855,14 +856,14 @@ fn plan_intervals_reduced_gg(
             row_offset += row_count;
         }
     } else {
-        let start_lat_idx = binary_search_descending_floor(&full_lats, lat_first);
+        let start_lat_idx = find_gaussian_lat_start(&full_lats, lat_first);
         for (j, &pl_j) in pl.iter().enumerate() {
             if pl_j == 0 {
                 continue;
             }
-            let delta = 360.0 / (pl_j as f64);
-            let (row_count, olon_first) = reduced_row_subarea(pl_j, lon_first, lon_last);
-            let lat_j = full_lats.get(start_lat_idx + j).copied().unwrap_or(0.0);
+            let (row_count, olon_first, delta) =
+                reduced_gg_row_lon_spec(pl_j, false, lon_first, lon_last, i_neg);
+            let lat_j = reduced_gg_row_lat(&full_lats, start_lat_idx, j, j_pos, false);
             if lat_j < lat_min - COORD_EPS || lat_j > lat_max + COORD_EPS {
                 row_offset += row_count;
                 continue;
@@ -873,11 +874,16 @@ fn plan_intervals_reduced_gg(
                 continue;
             }
             let mut run_start: Option<usize> = None;
-            for i in 0..row_count {
-                let lon_i = normalise_longitude(olon_first + (i as f64) * delta);
+            for i_scan in 0..row_count {
+                let i_logical = if i_neg {
+                    row_count - 1 - i_scan
+                } else {
+                    i_scan
+                };
+                let lon_i = normalise_longitude(olon_first + (i_logical as f64) * delta);
                 if lon_in_intervals(lon_i, &iv_buf) {
                     if run_start.is_none() {
-                        run_start = Some(i);
+                        run_start = Some(i_scan);
                     }
                     total_points += 1;
                     if include_coords {
@@ -885,7 +891,7 @@ fn plan_intervals_reduced_gg(
                         out_lons.push(lon_i);
                     }
                 } else if let Some(s) = run_start.take() {
-                    push_coalesced_range(&mut ranges, row_offset + s, i - s);
+                    push_coalesced_range(&mut ranges, row_offset + s, i_scan - s);
                 }
             }
             if let Some(s) = run_start {

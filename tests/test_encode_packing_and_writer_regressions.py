@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import struct
 import sys
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -236,3 +237,257 @@ def test_write_array_template_file_wavefront_chunking_parity(tmp_path: Path) -> 
         w.write_array(da_short, strict=False, wavefront_bytes=400)
     idx_short = gribx.GribIndex.open(str(short_ok_path))
     assert [m["generatingProcessIdentifier"] for m in idx_short.metadata()] == [10, 11]
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_encode_writable_concurrent_mutation_and_readonly_pin_safety(
+    tmp_path: Path, dtype: type[np.floating]
+) -> None:
+    from gribx import _gribx_rs
+
+    shape = (32, 32)
+    n_pts = shape[0] * shape[1]
+    meta = {
+        "gridType": "regular_ll",
+        "ni": shape[1],
+        "nj": shape[0],
+        "latitudeOfFirstGridPointInDegrees": 31.0,
+        "latitudeOfLastGridPointInDegrees": 0.0,
+        "longitudeOfFirstGridPointInDegrees": 0.0,
+        "longitudeOfLastGridPointInDegrees": 31.0,
+        "iDirectionIncrementInDegrees": 1.0,
+        "jDirectionIncrementInDegrees": 1.0,
+        "shortName": "t",
+        "typeOfLevel": "surface",
+        "level": 0,
+    }
+    precision = 1 if dtype is np.float32 else 2
+
+    # 1) Read-only contiguous arrays retain exact IEEE parity and release PEP 3118 pin cleanly.
+    ro_arr = np.linspace(250.0, 310.0, n_pts, dtype=dtype).reshape(shape)
+    ro_arr.flags.writeable = False
+    ref_before = sys.getrefcount(ro_arr)
+
+    raw_msg = _gribx_rs.encode_grib2_message(
+        ro_arr,
+        meta,
+        packing="ieee",
+        precision=precision,
+    )
+    assert sys.getrefcount(ro_arr) == ref_before
+    decoded = gribx.GribIndex.from_bytes(raw_msg).decode_one(0, dtype="float64").reshape(shape)
+    np.testing.assert_allclose(decoded, ro_arr, rtol=0.0, atol=0.0)
+
+    ro_grib1 = _gribx_rs.encode_grib1_message(ro_arr, meta, bits_per_value=16)
+    g1_vals = gribx.GribIndex.from_bytes(ro_grib1).decode_one(0, dtype="float64").reshape(shape)
+    np.testing.assert_allclose(g1_vals, ro_arr, rtol=0.0, atol=0.05)
+
+    ro_2d = np.tile(ro_arr.ravel(), (2, 1))
+    ro_2d.flags.writeable = False
+    ro_writer_path = tmp_path / f"ro_{dtype.__name__}.grib2"
+    with gribx.GribWriter(ro_writer_path) as w:
+        w._rs.write_one(ro_arr, meta, packing="ieee", precision=precision)
+        w._rs.write_batch([(ro_arr, meta, "ieee", None, None, precision, None, None, None)])
+        w._rs.write_batch_contiguous(ro_2d, [meta, meta], packing="ieee", precision=precision)
+    ro_idx = gribx.GribIndex.open(str(ro_writer_path))
+    assert len(ro_idx) == 4
+    for msg_i in range(4):
+        ro_vals = ro_idx.decode_one(msg_i, dtype="float64").reshape(shape)
+        np.testing.assert_allclose(ro_vals, ro_arr, rtol=0.0, atol=0.0)
+    assert sys.getrefcount(ro_arr) == ref_before
+
+    # 2) Read-only view of a writable base must snapshot-copy rather than race with base mutation.
+    base_buf = np.full(shape, 273.15, dtype=dtype)
+    ro_view = base_buf.view()
+    ro_view.flags.writeable = False
+    stop_view = threading.Event()
+
+    def _mutate_base() -> None:
+        toggle = False
+        while not stop_view.is_set():
+            base_buf[:] = 290.0 if toggle else 273.15
+            toggle = not toggle
+
+    t_view = threading.Thread(target=_mutate_base)
+    t_view.start()
+    try:
+        for _ in range(25):
+            msg = _gribx_rs.encode_grib2_message(
+                ro_view,
+                meta,
+                packing="ieee",
+                precision=precision,
+            )
+            vals = gribx.GribIndex.from_bytes(msg).decode_one(0, dtype="float64")
+            assert np.all(vals == vals[0])
+    finally:
+        stop_view.set()
+        t_view.join()
+
+    # 3) Writable array concurrent in-place mutation + resize((0,), refcheck=False) must not UAF or tear.
+    mut_arr = np.full(shape, 280.0, dtype=dtype)
+    stop_mut = threading.Event()
+
+    def _mutate_writable() -> None:
+        toggle = False
+        while not stop_mut.is_set():
+            mut_arr[:] = 300.0 if toggle else 280.0
+            toggle = not toggle
+
+    t_mut = threading.Thread(target=_mutate_writable)
+    t_mut.start()
+    mut_path = tmp_path / f"mut_{dtype.__name__}.grib2"
+    try:
+        with gribx.GribWriter(mut_path) as w:
+            for _ in range(25):
+                msg = _gribx_rs.encode_grib2_message(
+                    mut_arr,
+                    meta,
+                    packing="ieee",
+                    precision=precision,
+                )
+                vals = gribx.GribIndex.from_bytes(msg).decode_one(0, dtype="float64")
+                assert np.all(vals == vals[0])
+                w._rs.write_one(mut_arr, meta, packing="ieee", precision=precision)
+    finally:
+        stop_mut.set()
+        t_mut.join()
+
+    mut_idx = gribx.GribIndex.open(str(mut_path))
+    assert len(mut_idx) == 25
+    for msg_i in range(25):
+        mut_vals = mut_idx.decode_one(msg_i, dtype="float64")
+        assert np.all(mut_vals == mut_vals[0])
+
+    # Concurrent resize((0,), refcheck=False) on writable buffers must either snapshot cleanly or raise ValueError.
+    for _ in range(15):
+        ephemeral = np.full(shape, 260.0, dtype=dtype)
+        ready = threading.Barrier(2)
+
+        def _shrink_worker(arr: np.ndarray = ephemeral, barrier: threading.Barrier = ready) -> None:
+            barrier.wait()
+            arr.resize((0,), refcheck=False)
+
+        shrinker = threading.Thread(target=_shrink_worker)
+        shrinker.start()
+        try:
+            ready.wait()
+            try:
+                msg = _gribx_rs.encode_grib2_message(
+                    ephemeral,
+                    meta,
+                    packing="ieee",
+                    precision=precision,
+                )
+            except ValueError:
+                pass
+            else:
+                vals = gribx.GribIndex.from_bytes(msg).decode_one(0, dtype="float64")
+                np.testing.assert_allclose(vals, 260.0, rtol=0.0, atol=0.0)
+        finally:
+            shrinker.join()
+
+
+def test_writer_paths_preserve_masked_array_nan_bitmap(tmp_path: Path) -> None:
+    grid_meta = dict(
+        gridType="regular_ll",
+        latitudeOfFirstGridPointInDegrees=10.0,
+        latitudeOfLastGridPointInDegrees=0.0,
+        longitudeOfFirstGridPointInDegrees=0.0,
+        longitudeOfLastGridPointInDegrees=10.0,
+        shortName="t",
+        typeOfLevel="surface",
+        level=0,
+    )
+    mask_2x2 = np.array([[False, False], [False, True]], dtype=bool)
+    ma_f64 = np.ma.array([[1.0, 2.0], [3.0, 9999.0]], mask=mask_2x2, dtype=np.float64)
+    ma_f32 = np.ma.array([[1.0, 2.0], [3.0, 9999.0]], mask=mask_2x2, dtype=np.float32)
+    ma_i64 = np.ma.array([[1, 2], [3, 9999]], mask=mask_2x2, dtype=np.int64)
+    expected = np.array([1.0, 2.0, 3.0, np.nan], dtype=np.float64)
+
+    # 1. encode_grib2 across float64, float32, and int64 MaskedArrays
+    for ma_case in (ma_f64, ma_f32, ma_i64):
+        raw = gribx.encode_grib2(ma_case, **grid_meta)
+        idx = gribx.GribIndex.from_bytes(raw)
+        assert idx.meta_one(0)["bitmapPresent"] == 1
+        got = idx.decode_one(0, dtype="float64")
+        np.testing.assert_allclose(got, expected, atol=1e-4, equal_nan=True)
+
+    # 2. GribWriter.write
+    write_path = tmp_path / "masked_write.grib2"
+    with gribx.GribWriter(write_path) as w:
+        w.write(ma_f64, **grid_meta)
+    idx_w = gribx.GribIndex.open(str(write_path))
+    assert idx_w.meta_one(0)["bitmapPresent"] == 1
+    np.testing.assert_allclose(idx_w.decode_one(0, dtype="float64"), expected, atol=1e-4, equal_nan=True)
+
+    # 3. GribWriter.write_batch (both 3D MaskedArray fast path and sequence of MaskedArrays)
+    masked_3d = np.ma.array(
+        [
+            [[1.0, 2.0], [3.0, 9999.0]],
+            [[4.0, 9999.0], [6.0, 7.0]],
+        ],
+        mask=[
+            [[False, False], [False, True]],
+            [[False, True], [False, False]],
+        ],
+        dtype=np.float64,
+    )
+    nd_out_path = tmp_path / "masked_nd_out.grib2"
+    with gribx.GribWriter(nd_out_path) as w:
+        w.write_batch(masked_3d, [dict(grid_meta, step=0), dict(grid_meta, step=6)])
+    idx_bnd = gribx.GribIndex.open(str(nd_out_path))
+    assert len(idx_bnd) == 2
+    assert idx_bnd.meta_one(0)["bitmapPresent"] == 1
+    assert idx_bnd.meta_one(1)["bitmapPresent"] == 1
+    np.testing.assert_allclose(idx_bnd.decode_one(0, dtype="float64"), expected, atol=1e-4, equal_nan=True)
+    np.testing.assert_allclose(
+        idx_bnd.decode_one(1, dtype="float64"),
+        np.array([4.0, np.nan, 6.0, 7.0], dtype=np.float64),
+        atol=1e-4,
+        equal_nan=True,
+    )
+
+    seq_out_path = tmp_path / "masked_seq_out.grib2"
+    with gribx.GribWriter(seq_out_path) as w:
+        w.write_batch(
+            [ma_f64, ma_i64],
+            [
+                dict(grid_meta, packing="simple", bits_per_value=16, step=0),
+                dict(grid_meta, packing="ieee", bits_per_value=64, step=6),
+            ],
+        )
+    idx_bseq = gribx.GribIndex.open(str(seq_out_path))
+    assert len(idx_bseq) == 2
+    for msg_i in range(2):
+        assert idx_bseq.meta_one(msg_i)["bitmapPresent"] == 1
+        np.testing.assert_allclose(
+            idx_bseq.decode_one(msg_i, dtype="float64"), expected, atol=1e-4, equal_nan=True
+        )
+
+    tpl_out_path = tmp_path / "masked_tpl_out.grib2"
+    with gribx.GribWriter(tpl_out_path) as w:
+        w.write_batch([ma_f64, ma_i64], template=write_path)
+    idx_btpl = gribx.GribIndex.open(str(tpl_out_path))
+    assert len(idx_btpl) == 2
+    for msg_i in range(2):
+        assert idx_btpl.meta_one(msg_i)["bitmapPresent"] == 1
+        np.testing.assert_allclose(
+            idx_btpl.decode_one(msg_i, dtype="float64"), expected, atol=1e-4, equal_nan=True
+        )
+
+    # 4. to_grib with MaskedArray-backed DataArray
+    da = xr.DataArray(
+        ma_f64,
+        dims=("latitude", "longitude"),
+        coords={
+            "latitude": np.array([10.0, 0.0], dtype=np.float64),
+            "longitude": np.array([0.0, 10.0], dtype=np.float64),
+        },
+        name="t",
+    )
+    togrib_path = tmp_path / "masked_togrib.grib2"
+    gribx.to_grib(da, togrib_path)
+    idx_tg = gribx.GribIndex.open(str(togrib_path))
+    assert idx_tg.meta_one(0)["bitmapPresent"] == 1
+    np.testing.assert_allclose(idx_tg.decode_one(0, dtype="float64"), expected, atol=1e-4, equal_nan=True)

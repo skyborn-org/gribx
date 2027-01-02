@@ -1151,6 +1151,52 @@ class Field:
             f"dataDate={date!r}, dataTime={time!r}, step={step!r}, edition={ed!r})"
         )
 
+    def _repr_html_(self) -> str:
+        from ._repr import display_path, render_html_card
+
+        meta = self._raw_meta()
+        try:
+            shape: tuple[int, ...] | None = self.shape
+        except (KeyError, TypeError, ValueError):
+            shape = None
+        sn = str(meta.get("shortName", "?"))
+        tol = meta.get("typeOfLevel", "?")
+        lvl = meta.get("level", "?")
+        date = meta.get("dataDate", "?")
+        time = meta.get("dataTime", "?")
+        step = meta.get("endStep", meta.get("step", "?"))
+        ed = meta.get("edition")
+
+        badges: list[tuple[str, bool]] = []
+        if ed is not None:
+            badges.append((f"GRIB{ed}", False))
+        if shape:
+            badges.append((f"shape={shape}", False))
+        badges.append((f"{tol}={lvl}", False))
+
+        fields: list[tuple[str, str]] = [("shortName", sn)]
+        name = meta.get("name")
+        if name:
+            fields.append(("name", str(name)))
+        fields.extend(
+            [
+                ("typeOfLevel", str(tol)),
+                ("level", str(lvl)),
+                ("dataDate", str(date)),
+                ("dataTime", str(time)),
+                ("step", str(step)),
+            ]
+        )
+        grid_type = meta.get("gridType")
+        if grid_type:
+            fields.append(("gridType", str(grid_type)))
+        if shape is not None:
+            fields.append(("shape", str(shape)))
+        src_label = display_path(self.source)
+        if src_label:
+            fields.append(("source", src_label))
+        return render_html_card("gribx.Field", subtitle=sn, badges=badges, fields=fields)
+
 
 def _compact_entries(
     sources: Sequence[_SourceRef],
@@ -2103,30 +2149,65 @@ class FieldList(Sequence[Field]):
                 )
             field_shape = shapes[0]
 
-        alt_scan = (
-            (len(shapes[0]) == 2) if apply_alternative_row_scan is None else bool(apply_alternative_row_scan)
-        )
-
         self._materialize_catalog_sources()
 
-        # Fast path: single non-catalog source with homogeneous shape decodes straight into one buffer.
-        if len(self._sources) == 1 and not self._sources[0].is_catalog_lazy:
-            idx = self._sources[0].index
-            assert idx is not None
-            msg_indices = [m for _, m in self._entries]
-            arr = idx.decode_batch(
-                msg_indices,
+        missing_f = float(missing_value)
+
+        def _decode_and_shape(
+            decode_fn: Any,
+            arg: Any,
+            count: int,
+            entry_alt: bool,
+        ) -> Any:
+            decoded = decode_fn(
+                arg,
                 dtype=rust_dt,
-                missing_value=float(missing_value),
-                apply_alternative_row_scan=alt_scan,
+                missing_value=missing_f,
+                apply_alternative_row_scan=entry_alt,
             )
             if needs_cast:
-                arr = arr.astype(np_dt, copy=False)
-            return arr.reshape((n,) + field_shape)
+                decoded = decoded.astype(np_dt, copy=False)
+            return decoded.reshape((count,) + field_shape)
 
-        out = np.empty((n,) + field_shape, dtype=np_dt)
+        # Fast path: single non-catalog source with uniform alt_scan decodes straight into one buffer;
+        # mixed 1D/2D grids under flatten=True fall through to the grouped decode+scatter path below.
+        if (
+            len(self._sources) == 1
+            and not self._sources[0].is_catalog_lazy
+            and (
+                apply_alternative_row_scan is not None
+                or not flatten
+                or len({len(sh) == 2 for sh in shapes}) == 1
+            )
+        ):
+            idx = self._sources[0].index
+            assert idx is not None
+            entry_alt = (
+                (len(shapes[0]) == 2)
+                if apply_alternative_row_scan is None
+                else bool(apply_alternative_row_scan)
+            )
+            msg_indices = [m for _, m in self._entries]
+            return _decode_and_shape(idx.decode_batch, msg_indices, n, entry_alt)
+
+        try:
+            from . import _gribx_rs
+        except ImportError:  # pragma: no cover
+            _gribx_rs = None  # type: ignore[assignment]
+        raw_decode_multi = getattr(_gribx_rs, "decode_batch_multi", None) if _gribx_rs is not None else None
+        raw_grib_index_cls = getattr(_gribx_rs, "GribIndex", None) if _gribx_rs is not None else None
+        decode_batch_multi = raw_decode_multi if callable(raw_decode_multi) else None
+        rust_grib_index_cls: type[Any] | None = (
+            raw_grib_index_cls if isinstance(raw_grib_index_cls, type) else None
+        )
+        can_multi = decode_batch_multi is not None and rust_grib_index_cls is not None
+
+        resolved_targets: list[tuple[Any, int]] = []
         grouped: dict[tuple[int, bool], list[tuple[int, int]]] = {}
-        idx_by_id: dict[int, GribIndex] = {}
+        idx_by_id: dict[int, Any] = {}
+        alt_flags: set[bool] = set()
+        all_local = can_multi
+
         for pos, ((src_pos, msg_idx), sh) in enumerate(zip(self._entries, shapes)):
             idx, grib_msg_idx = self._sources[src_pos].resolve_handle(msg_idx)
             idx_key = id(idx)
@@ -2134,36 +2215,53 @@ class FieldList(Sequence[Field]):
             entry_alt = (
                 (len(sh) == 2) if apply_alternative_row_scan is None else bool(apply_alternative_row_scan)
             )
+            alt_flags.add(entry_alt)
+            resolved_targets.append((idx, grib_msg_idx))
+            if all_local and (rust_grib_index_cls is None or not isinstance(idx, rust_grib_index_cls)):
+                all_local = False
             grouped.setdefault((idx_key, entry_alt), []).append((pos, grib_msg_idx))
 
         if len(grouped) == 1:
             (idx_key, entry_alt), items = next(iter(grouped.items()))
             idx = idx_by_id[idx_key]
             msg_indices = [m for _, m in items]
-            arr = idx.decode_batch(
-                msg_indices,
-                dtype=rust_dt,
-                missing_value=float(missing_value),
-                apply_alternative_row_scan=entry_alt,
-            )
-            if needs_cast:
-                arr = arr.astype(np_dt, copy=False)
-            return arr.reshape((n,) + field_shape)
+            return _decode_and_shape(idx.decode_batch, msg_indices, n, entry_alt)
+
+        if all_local and len(alt_flags) == 1:
+            assert decode_batch_multi is not None
+            return _decode_and_shape(decode_batch_multi, resolved_targets, n, next(iter(alt_flags)))
+
+        out = np.empty((n,) + field_shape, dtype=np_dt)
+        local_groups_by_alt: dict[bool, list[tuple[Any, list[tuple[int, int]]]]] = {}
+        fallback_groups: list[tuple[Any, bool, list[tuple[int, int]]]] = []
 
         for (idx_key, entry_alt), items in grouped.items():
             idx = idx_by_id[idx_key]
+            if can_multi and rust_grib_index_cls is not None and isinstance(idx, rust_grib_index_cls):
+                local_groups_by_alt.setdefault(entry_alt, []).append((idx, items))
+            else:
+                fallback_groups.append((idx, entry_alt, items))
+
+        for entry_alt, local_groups in local_groups_by_alt.items():
+            if len(local_groups) >= 2:
+                assert decode_batch_multi is not None
+                bucket_targets: list[tuple[Any, int]] = []
+                out_positions: list[int] = []
+                for idx, items in local_groups:
+                    for pos, grib_msg_idx in items:
+                        out_positions.append(pos)
+                        bucket_targets.append((idx, grib_msg_idx))
+                out[out_positions] = _decode_and_shape(
+                    decode_batch_multi, bucket_targets, len(out_positions), entry_alt
+                )
+            else:
+                idx, items = local_groups[0]
+                fallback_groups.append((idx, entry_alt, items))
+
+        for idx, entry_alt, items in fallback_groups:
             msg_indices = [m for _, m in items]
-            decoded = idx.decode_batch(
-                msg_indices,
-                dtype=rust_dt,
-                missing_value=float(missing_value),
-                apply_alternative_row_scan=entry_alt,
-            )
-            if needs_cast:
-                decoded = decoded.astype(np_dt, copy=False)
-            decoded = decoded.reshape((len(items),) + field_shape)
             out_positions = [pos for pos, _ in items]
-            out[out_positions] = decoded
+            out[out_positions] = _decode_and_shape(idx.decode_batch, msg_indices, len(items), entry_alt)
 
         return out
 
@@ -2606,8 +2704,8 @@ class FieldList(Sequence[Field]):
     ) -> list[Any]:
         """Build merged ``xr.Dataset`` list reusing this single-source ``GribIndex``."""
         from .xarray_plugin import (
-            _prune_preferred_chunks,
             _raw_open_datasets_from_index,
+            _squeeze_non_geo_dims,
             apply_preferred_chunks,
             merge_datasets,
         )
@@ -2646,9 +2744,7 @@ class FieldList(Sequence[Field]):
                 combine_attrs="identical",
                 compat="no_conflicts",
             ):
-                out = ds.squeeze() if squeeze else ds
-                if squeeze:
-                    _prune_preferred_chunks(out)
+                out = _squeeze_non_geo_dims(ds) if squeeze else ds
                 if chunks is not None:
                     out = apply_preferred_chunks(out, chunks)
                 merged.append(out)

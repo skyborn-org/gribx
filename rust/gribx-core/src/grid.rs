@@ -625,7 +625,7 @@ pub fn parse_grib1_grid_with_centre(sec2: &[u8], centre: Option<u16>) -> GridInf
             g.dy_metres = Some(u24_be(&sec2[23..26]) as f64);
             g.projection_centre_flag = Some(sec2[26]);
             g.south_pole_on_plane = (sec2[26] & 0x80) != 0;
-            g.lad = Some(60.0);
+            g.lad = Some(if g.south_pole_on_plane { -60.0 } else { 60.0 });
         } else if matches!(drt, 6 | 7 | 9) && sec2.len() >= 28 {
             g.lat_last = Some(signed3(&sec2[17..20]) as f64 / 1000.0);
             g.lon_last = Some(signed3(&sec2[20..23]) as f64 / 1000.0);
@@ -2428,6 +2428,93 @@ pub(crate) fn build_regular_gg_1d(grid: &GridInfo) -> Result<(Vec<f64>, Vec<f64>
     Ok((lats, lons))
 }
 
+pub(crate) fn is_reduced_gg_global(grid: &GridInfo, pl: &[u32], full_lats: &[f64]) -> bool {
+    let (Some(&first_lat), Some(&last_lat)) = (full_lats.first(), full_lats.last()) else {
+        return false;
+    };
+    let lat_first = grid.lat_first.unwrap_or(first_lat);
+    let lat_last = grid.lat_last.unwrap_or(last_lat);
+    let (lat_north, lat_south) = if grid.j_scans_positively {
+        (lat_last, lat_first)
+    } else {
+        (lat_first, lat_last)
+    };
+    let lon_first = normalise_longitude(grid.lon_first.unwrap_or(0.0));
+    let lon_last = normalise_longitude(grid.lon_last.unwrap_or(0.0));
+    let max_pl = pl.iter().copied().max().unwrap_or(0);
+    let ang_prec = grid
+        .angle_subdivisions
+        .map(|s| 1.0 / s)
+        .unwrap_or(1.0 / 1_000_000.0);
+    let lon_matches = is_gaussian_global(
+        lat_north, lat_south, lon_first, lon_last, max_pl, full_lats, ang_prec,
+    ) || (grid.i_scans_negatively
+        && is_gaussian_global(
+            lat_north, lat_south, lon_last, lon_first, max_pl, full_lats, ang_prec,
+        ));
+    let global_total: usize = pl.iter().map(|&c| c as usize).sum();
+    lon_matches && pl.len() <= full_lats.len() && global_total == grid.number_of_points
+}
+
+pub(crate) fn find_gaussian_lat_start(full_lats: &[f64], lat_first: f64) -> usize {
+    binary_search_gaussian_lat(full_lats, lat_first).unwrap_or_else(|| {
+        if let Some(&last) = full_lats.last() {
+            if (lat_first - last).abs() < 1e-3 || lat_first < last {
+                return full_lats.len().saturating_sub(1);
+            }
+        }
+        binary_search_descending_floor(full_lats, lat_first)
+    })
+}
+
+#[inline]
+pub(crate) fn reduced_gg_row_lat(
+    full_lats: &[f64],
+    start_lat_idx: usize,
+    row_j: usize,
+    j_scans_positively: bool,
+    is_global: bool,
+) -> f64 {
+    if is_global {
+        let idx = if j_scans_positively {
+            full_lats.len().saturating_sub(1).saturating_sub(row_j)
+        } else {
+            row_j
+        };
+        full_lats.get(idx).copied().unwrap_or(0.0)
+    } else if j_scans_positively {
+        start_lat_idx
+            .checked_sub(row_j)
+            .and_then(|idx| full_lats.get(idx))
+            .copied()
+            .unwrap_or(0.0)
+    } else {
+        full_lats.get(start_lat_idx + row_j).copied().unwrap_or(0.0)
+    }
+}
+
+#[inline]
+pub(crate) fn reduced_gg_row_lon_spec(
+    pl_j: u32,
+    is_global: bool,
+    lon_first: f64,
+    lon_last: f64,
+    i_scans_negatively: bool,
+) -> (usize, f64, f64) {
+    let delta = 360.0 / (pl_j as f64);
+    if is_global {
+        (pl_j as usize, 0.0, delta)
+    } else {
+        let (lon_w, lon_e) = if i_scans_negatively {
+            (lon_last, lon_first)
+        } else {
+            (lon_first, lon_last)
+        };
+        let (row_count, olon_first) = reduced_row_subarea(pl_j, lon_w, lon_e);
+        (row_count, olon_first, delta)
+    }
+}
+
 fn build_reduced_gg_1d(grid: &GridInfo) -> Result<(Vec<f64>, Vec<f64>), DecodeError> {
     let trunc = grid.n.ok_or_else(|| DecodeError::InvalidData {
         msg: format!("{} missing N", grid.grid_type),
@@ -2441,49 +2528,45 @@ fn build_reduced_gg_1d(grid: &GridInfo) -> Result<(Vec<f64>, Vec<f64>), DecodeEr
     let mut lons = Vec::with_capacity(nv);
 
     let lat_first = grid.lat_first.unwrap_or(full_lats[0]);
-    let lat_last = grid.lat_last.unwrap_or(*full_lats.last().unwrap_or(&0.0));
     let lon_first = normalise_longitude(grid.lon_first.unwrap_or(0.0));
     let lon_last = normalise_longitude(grid.lon_last.unwrap_or(0.0));
-    let max_pl = pl.iter().copied().max().unwrap_or(0);
-    let ang_prec = grid
-        .angle_subdivisions
-        .map(|s| 1.0 / s)
-        .unwrap_or(1.0 / 1_000_000.0);
-    let is_global = is_gaussian_global(
-        lat_first, lat_last, lon_first, lon_last, max_pl, &full_lats, ang_prec,
-    );
+    let is_global = is_reduced_gg_global(grid, pl, &full_lats);
+    let i_neg = grid.i_scans_negatively;
+    let j_pos = grid.j_scans_positively;
 
-    if is_global && pl.len() <= full_lats.len() {
-        let mut overflow = false;
-        for (j, &row_count) in pl.iter().enumerate() {
-            if lats.len() + (row_count as usize) > nv {
-                overflow = true;
-                break;
-            }
-            let lat_j = full_lats[j];
+    if is_global {
+        for (j, &row_count_u32) in pl.iter().enumerate() {
+            let row_count = row_count_u32 as usize;
+            let lat_j = reduced_gg_row_lat(&full_lats, 0, j, j_pos, true);
             let rc_f = row_count as f64;
-            for i in 0..row_count {
-                lons.push((i as f64) * 360.0 / rc_f);
+            for i_scan in 0..row_count {
+                let i_logical = if i_neg {
+                    row_count - 1 - i_scan
+                } else {
+                    i_scan
+                };
+                lons.push((i_logical as f64) * 360.0 / rc_f);
                 lats.push(lat_j);
             }
         }
-        if !overflow && lats.len() == nv {
-            return Ok((lats, lons));
-        }
-        lats.clear();
-        lons.clear();
+        return Ok((lats, lons));
     }
 
-    let start_lat_idx = binary_search_descending_floor(&full_lats, lat_first);
+    let start_lat_idx = find_gaussian_lat_start(&full_lats, lat_first);
     for (j, &pl_j) in pl.iter().enumerate() {
         if pl_j == 0 {
             continue;
         }
-        let delta = 360.0 / (pl_j as f64);
-        let (row_count, olon_first) = reduced_row_subarea(pl_j, lon_first, lon_last);
-        let lat_j = full_lats.get(start_lat_idx + j).copied().unwrap_or(0.0);
-        for i in 0..row_count {
-            lons.push(normalise_longitude(olon_first + (i as f64) * delta));
+        let (row_count, olon_first, delta) =
+            reduced_gg_row_lon_spec(pl_j, false, lon_first, lon_last, i_neg);
+        let lat_j = reduced_gg_row_lat(&full_lats, start_lat_idx, j, j_pos, false);
+        for i_scan in 0..row_count {
+            let i_logical = if i_neg {
+                row_count - 1 - i_scan
+            } else {
+                i_scan
+            };
+            lons.push(normalise_longitude(olon_first + (i_logical as f64) * delta));
             lats.push(lat_j);
         }
     }
@@ -2564,10 +2647,14 @@ fn build_polar_stereographic(grid: &GridInfo) -> Result<GridCoordinates, DecodeE
     let lat_first = grid.lat_first.unwrap_or(0.0) * PROJ_DEG2RAD;
     let lon_first = grid.lon_first.unwrap_or(0.0) * PROJ_DEG2RAD;
 
-    let sign = if central_lat < 0.0 { -1.0 } else { 1.0 };
+    let sign = if grid.south_pole_on_plane || central_lat < 0.0 {
+        -1.0
+    } else {
+        1.0
+    };
     let has_secant = (central_lat.abs() - PROJ_PI_OVER_2).abs() > PROJ_EPSILON;
     let (mcs, tcs) = if has_secant {
-        let con1 = sign * central_lat;
+        let con1 = central_lat.abs();
         (con1.cos(), (0.5 * (PROJ_PI_OVER_2 - con1)).tan())
     } else {
         (0.0, 1.0)
@@ -4788,5 +4875,183 @@ mod tests {
             [0xff; 4],
         );
         assert!(build_grid_coordinates(&parse_grib2_grid(&s3_bad_centre, 0)).is_err());
+    }
+
+    #[test]
+    fn polar_stereographic_south_pole_on_plane_grib1_and_grib2() {
+        // GRIB1 DRT 5 with projectionCentreFlag=0x80 (southPoleOnPlane) sets lad=-60 and projects south
+        let mut s2 = vec![0u8; 28];
+        s2[5] = 5; // DRT 5 polar stereographic
+        s2[6..8].copy_from_slice(&2u16.to_be_bytes());
+        s2[8..10].copy_from_slice(&2u16.to_be_bytes());
+        // lat_first = -60.0 (-60000 millidegrees, sign bit 0x800000)
+        s2[10..13].copy_from_slice(&[0x80, 0xea, 0x60]);
+        // lon_first = 10.0 (10000 millidegrees)
+        s2[13..16].copy_from_slice(&[0x00, 0x27, 0x10]);
+        s2[16] = 0x08;
+        s2[17..20].copy_from_slice(&[0x00, 0x00, 0x00]); // lov=0
+        s2[20..23].copy_from_slice(&25_000u32.to_be_bytes()[1..4]);
+        s2[23..26].copy_from_slice(&25_000u32.to_be_bytes()[1..4]);
+        s2[26] = 0x80; // southPoleOnPlane
+        s2[27] = 0x40; // jScansPositively
+
+        let g1 = parse_grib1_grid_with_centre(&s2, None);
+        assert!(g1.south_pole_on_plane);
+        assert_eq!(g1.lad, Some(-60.0));
+        match build_grid_coordinates(&g1).unwrap() {
+            GridCoordinates::Regular2D { latitudes, .. } => {
+                assert!(latitudes.iter().all(|&la| la < -50.0));
+                assert!((latitudes[0] - (-60.0)).abs() < 1e-6);
+            }
+            other => panic!("expected Regular2D, got {other:?}"),
+        }
+
+        // GRIB2 GDT 3.20 with projectionCentreFlag=0x80 even when LaD is encoded as +60.0
+        let mut s3 = vec![0u8; 65];
+        s3[4] = 3;
+        s3[6..10].copy_from_slice(&4u32.to_be_bytes());
+        s3[12..14].copy_from_slice(&20u16.to_be_bytes());
+        s3[14] = 6;
+        s3[30..34].copy_from_slice(&2u32.to_be_bytes());
+        s3[34..38].copy_from_slice(&2u32.to_be_bytes());
+        s3[38..42].copy_from_slice(&encode_grib2_signed_i32(-60_000_000));
+        s3[42..46].copy_from_slice(&10_000_000u32.to_be_bytes());
+        s3[47..51].copy_from_slice(&encode_grib2_signed_i32(60_000_000)); // +60 LaD
+        s3[55..59].copy_from_slice(&25_000_000u32.to_be_bytes());
+        s3[59..63].copy_from_slice(&25_000_000u32.to_be_bytes());
+        s3[63] = 0x80; // southPoleOnPlane
+        s3[64] = 0x40; // jScansPositively
+
+        let g2_pos_lad = parse_grib2_grid(&s3, 0);
+        assert!(g2_pos_lad.south_pole_on_plane);
+        let mut g2_neg_lad = g2_pos_lad.clone();
+        g2_neg_lad.lad = Some(-60.0);
+        let (lats_pos, lons_pos) = match build_grid_coordinates(&g2_pos_lad).unwrap() {
+            GridCoordinates::Regular2D {
+                latitudes,
+                longitudes,
+                ..
+            } => (latitudes, longitudes),
+            other => panic!("expected Regular2D, got {other:?}"),
+        };
+        let (lats_neg, lons_neg) = match build_grid_coordinates(&g2_neg_lad).unwrap() {
+            GridCoordinates::Regular2D {
+                latitudes,
+                longitudes,
+                ..
+            } => (latitudes, longitudes),
+            other => panic!("expected Regular2D, got {other:?}"),
+        };
+        for (a, b) in lats_pos.iter().zip(lats_neg.iter()) {
+            assert!((a - b).abs() < 1e-12);
+        }
+        for (a, b) in lons_pos.iter().zip(lons_neg.iter()) {
+            assert!((a - b).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn reduced_gg_south_to_north_and_negative_i_scan_parity() {
+        let full_lats = gaussian_latitudes(16).unwrap();
+        let pl_global = vec![20u32; 32];
+        let total_global: usize = pl_global.iter().map(|&c| c as usize).sum();
+
+        // 1. Global S->N + E->W (j_scans_positively=true, i_scans_negatively=true)
+        let g_global = GridInfo {
+            grid_type: "reduced_gg".to_string(),
+            number_of_points: total_global,
+            n: Some(16),
+            pl: Some(Arc::from(pl_global.clone())),
+            lat_first: Some(full_lats[31]),
+            lat_last: Some(full_lats[0]),
+            lon_first: Some(342.0),
+            lon_last: Some(0.0),
+            i_scans_negatively: true,
+            j_scans_positively: true,
+            ..GridInfo::default()
+        };
+        let (lats, lons) = match build_grid_coordinates(&g_global).unwrap() {
+            GridCoordinates::Reduced1D {
+                latitudes,
+                longitudes,
+            } => (latitudes, longitudes),
+            other => panic!("expected Reduced1D, got {other:?}"),
+        };
+        assert_eq!(lats.len(), total_global);
+        for row in 0..32 {
+            let expected_lat = full_lats[31 - row];
+            for col in 0..20 {
+                let idx = row * 20 + col;
+                assert!((lats[idx] - expected_lat).abs() < 1e-12);
+                let expected_lon = ((19 - col) as f64) * 18.0;
+                assert!((lons[idx] - expected_lon).abs() < 1e-12);
+            }
+        }
+
+        // Cross-module parity: polytope bbox and find_nearest_candidates
+        let plan =
+            crate::polytope::plan_bbox_ranges(&g_global, -90.0, 90.0, 0.0, 360.0, true).unwrap();
+        assert_eq!(plan.total_points, total_global);
+        assert_eq!(plan.latitudes.len(), total_global);
+        for (idx, (&la, &lo)) in plan
+            .latitudes
+            .iter()
+            .zip(plan.longitudes.iter())
+            .enumerate()
+        {
+            assert!((la - lats[idx]).abs() < 1e-12);
+            assert!((lo - lons[idx]).abs() < 1e-12);
+        }
+
+        let near =
+            crate::nearest::find_nearest_candidates(&g_global, full_lats[30], 342.0, 1, None)
+                .unwrap();
+        assert_eq!(near[0].index, 20);
+        assert!((near[0].lat - lats[20]).abs() < 1e-12);
+        assert!((near[0].lon - lons[20]).abs() < 1e-12);
+
+        // 2. Subarea S->N + E->W (j_scans_positively=true, i_scans_negatively=true)
+        let sub_pl = vec![36u32; 4];
+        let g_sub = GridInfo {
+            grid_type: "reduced_gg".to_string(),
+            number_of_points: 12,
+            n: Some(16),
+            pl: Some(Arc::from(sub_pl)),
+            lat_first: Some(full_lats[25]),
+            lat_last: Some(full_lats[22]),
+            lon_first: Some(30.0),
+            lon_last: Some(10.0),
+            i_scans_negatively: true,
+            j_scans_positively: true,
+            ..GridInfo::default()
+        };
+        let (sub_lats, sub_lons) = match build_grid_coordinates(&g_sub).unwrap() {
+            GridCoordinates::Reduced1D {
+                latitudes,
+                longitudes,
+            } => (latitudes, longitudes),
+            other => panic!("expected Reduced1D, got {other:?}"),
+        };
+        assert_eq!(sub_lats.len(), 12);
+        for row in 0..4 {
+            let expected_lat = full_lats[25 - row];
+            for (col, expected_lon) in [30.0_f64, 20.0, 10.0].into_iter().enumerate() {
+                let idx = row * 3 + col;
+                assert!((sub_lats[idx] - expected_lat).abs() < 1e-12);
+                assert!((sub_lons[idx] - expected_lon).abs() < 1e-12);
+            }
+        }
+        let sub_plan =
+            crate::polytope::plan_bbox_ranges(&g_sub, -90.0, 90.0, 0.0, 360.0, true).unwrap();
+        assert_eq!(sub_plan.total_points, 12);
+        for (idx, (&la, &lo)) in sub_plan
+            .latitudes
+            .iter()
+            .zip(sub_plan.longitudes.iter())
+            .enumerate()
+        {
+            assert!((la - sub_lats[idx]).abs() < 1e-12);
+            assert!((lo - sub_lons[idx]).abs() < 1e-12);
+        }
     }
 }
