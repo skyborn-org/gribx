@@ -1818,3 +1818,238 @@ def test_remote_partial_decode_edge_cases_and_error_propagation() -> None:
             bad_idx.extract_points([0], [0, 1], dtype="float32")
     finally:
         bad_idx.close()
+
+
+def _make_triangular_grib2_message() -> bytes:
+    n_tri = 10 * 2 * 2  # nd=10, Ni=1 -> 40 vertices
+    tri_vals = np.linspace(260.0, 299.0, n_tri, dtype=np.float64)
+    return gribx.encode_grib2_message(
+        tri_vals,
+        {
+            "gridType": "triangular_grid",
+            "n2": 1,
+            "n3": 1,
+            "Ni": 1,
+            "nd": 10,
+            "gridPointPosition": 0,
+            "numberOfPoints": n_tri,
+            "shortName": "t",
+            "typeOfLevel": "surface",
+            "level": 0,
+            "dataDate": 20240601,
+            "dataTime": 0,
+        },
+        packing="simple",
+        bits_per_value=16,
+    )
+
+
+def test_inspect_grib_prefix_grid_spec_and_triangular_coords() -> None:
+    msg = _make_grib2_message("t", 270.0, step=0, level=500, ni=12, nj=10)
+    local_spec = gribx.GribIndex.from_bytes(msg).grid_spec(0)
+
+    default_info = gribx._gribx_rs.inspect_grib_prefix(msg, include_coords=False)
+    assert "grid_spec" not in default_info
+
+    spec_info = gribx._gribx_rs.inspect_grib_prefix(
+        msg,
+        include_coords=False,
+        include_grid_spec=True,
+    )
+    assert spec_info["grid_coords"] is None
+    assert spec_info["grid_spec"] == local_spec
+
+    tri_msg = _make_triangular_grib2_message()
+    tri_local = gribx.GribIndex.from_bytes(tri_msg).grid_spec(0, include_coords=False)
+    tri_local_coords = gribx.GribIndex.from_bytes(tri_msg).grid_spec(0, include_coords=True)
+
+    tri_no_coords = gribx._gribx_rs.inspect_grib_prefix(
+        tri_msg,
+        include_coords=False,
+        include_grid_spec=True,
+    )["grid_spec"]
+    assert tri_no_coords == tri_local
+    assert "latitudes" not in tri_no_coords
+    assert "longitudes" not in tri_no_coords
+
+    tri_with_coords = gribx._gribx_rs.inspect_grib_prefix(
+        tri_msg,
+        include_coords=True,
+        include_grid_spec=True,
+    )["grid_spec"]
+    assert set(tri_with_coords.keys()) == set(tri_local_coords.keys())
+    np.testing.assert_allclose(tri_with_coords["latitudes"], tri_local_coords["latitudes"])
+    np.testing.assert_allclose(tri_with_coords["longitudes"], tri_local_coords["longitudes"])
+
+
+def test_remote_grid_spec_parity_caching_and_cf_grid_mapping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    blob, _, ndjson_idx, _ = _build_multi_step_grib2()
+    local_idx = gribx.GribIndex.from_bytes(blob)
+    expected_spec = local_idx.grid_spec(0)
+
+    # 1. Counting source: cached Section 3 prefix serves grid_spec with zero payload reads
+    src = _CountingByteRangeSource(blob)
+    with gribx_remote.open_remote_grib_index(src, header_probe=True, max_gap_bytes=0) as ridx:
+        src.reset_counts()
+        got_spec = ridx.grid_spec(0)
+        assert got_spec == expected_spec
+        assert src.total_bytes_read == 0
+
+        # Mutating returned dict/nested dicts must not corrupt cached state
+        got_spec["grid_type"] = "corrupted"
+        got_spec["earth"]["radius_m"] = -1.0
+        got_spec["scanning"]["i_scans_negatively"] = not got_spec["scanning"]["i_scans_negatively"]
+        fresh_spec = ridx.grid_spec(0)
+        assert fresh_spec == expected_spec
+        assert src.total_bytes_read == 0
+
+        # Bounds checks
+        with pytest.raises(IndexError):
+            ridx.grid_spec(-1)
+        with pytest.raises(IndexError):
+            ridx.grid_spec(len(ridx))
+
+    # 1b. Uncached prefix fallback (e.g. worker reopen) reads only header prefix, never Section 7
+    uncached_src = _CountingByteRangeSource(blob)
+    with gribx_remote.RemoteGribIndex(
+        uncached_src,
+        [(0, len(blob) // 4, 0)],
+        metas=None,
+        max_gap_bytes=0,
+    ) as uncached_ridx:
+        uncached_src.reset_counts()
+        assert uncached_ridx.grid_spec(0) == expected_spec
+        bytes_after_first = uncached_src.total_bytes_read
+        assert 0 < bytes_after_first < len(blob) // 4
+        # Subsequent call hits cache with zero extra reads
+        assert uncached_ridx.grid_spec(0) == expected_spec
+        assert uncached_src.total_bytes_read == bytes_after_first
+
+    # 2. Triangular grid include_coords=True via RemoteGribIndex
+    tri_blob = _make_triangular_grib2_message()
+    tri_local_coords = gribx.GribIndex.from_bytes(tri_blob).grid_spec(0, include_coords=True)
+    tri_src = _CountingByteRangeSource(tri_blob)
+    with gribx_remote.open_remote_grib_index(tri_src, header_probe=True) as tri_ridx:
+        tri_src.reset_counts()
+        tri_remote_no_coords = tri_ridx.grid_spec(0, include_coords=False)
+        tri_remote_coords = tri_ridx.grid_spec(0, include_coords=True)
+        assert tri_src.total_bytes_read == 0
+        assert "latitudes" not in tri_remote_no_coords
+        np.testing.assert_allclose(tri_remote_coords["latitudes"], tri_local_coords["latitudes"])
+        np.testing.assert_allclose(tri_remote_coords["longitudes"], tri_local_coords["longitudes"])
+
+    # 3. Remote Field, FieldList, Dataset, and xarray open_dataset(..., cf_grid_mapping=True)
+    monkeypatch.setitem(sys.modules, "fsspec", None)
+    server, reqs, lock, base_url = _start_range_server(
+        {
+            "/forecast.grib2": blob,
+            "/forecast.grib2.index": ndjson_idx.encode("utf-8"),
+        }
+    )
+    try:
+        url = f"{base_url}/forecast.grib2"
+        with gribx.open_fieldlist(url, header_probe=False) as fl:
+            with lock:
+                reqs_before = len(reqs)
+            assert fl.grid_spec() == expected_spec
+            assert fl[0].grid_spec() == expected_spec
+            with lock:
+                assert len(reqs) == reqs_before
+
+        from gribx.xarray_plugin import GribxDataStore
+
+        store = GribxDataStore(url, header_probe=False)
+        try:
+            assert store.ds is not None
+            with lock:
+                reqs_before = len(reqs)
+            assert store.ds.grid_spec() == expected_spec
+            with lock:
+                assert len(reqs) == reqs_before
+        finally:
+            store.close()
+
+        with lock:
+            reqs_before_xr = len(reqs)
+        with xr.open_dataset(
+            url,
+            engine="gribx",
+            backend_kwargs={"cf_grid_mapping": True, "header_probe": False},
+        ) as xr_ds:
+            assert "crs" in xr_ds.coords
+            assert xr_ds["t"].attrs.get("grid_mapping") == "crs"
+            assert xr_ds.coords["crs"].attrs.get("grid_mapping_name") == "latitude_longitude"
+            with lock:
+                grib_bytes = sum(r["bytes"] for r in reqs[reqs_before_xr:] if r["path"] == "/forecast.grib2")
+            assert grib_bytes < len(blob) * 0.4
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_remote_grib_index_context_manager_and_point_indices_errors() -> None:
+    msg = _make_grib2_message("t", 270.0, step=0, level=500, ni=10, nj=10)
+    closed_calls: list[int] = []
+
+    class _ClosableRangeSource(_CountingByteRangeSource):
+        def close(self) -> None:
+            closed_calls.append(1)
+
+    src = _ClosableRangeSource(msg)
+    with gribx_remote.RemoteGribIndex(
+        src,
+        [(0, len(msg), 0)],
+        metas=None,
+        owns_source=True,
+    ) as ridx:
+        with pytest.raises(TypeError, match="point_indices") as type_exc:
+            ridx.extract_points([0], [True, False])
+        assert "flat_indices" not in str(type_exc.value)
+
+        with pytest.raises(TypeError, match="point_indices") as float_exc:
+            ridx.extract_points([0], [0.5])
+        assert "flat_indices" not in str(float_exc.value)
+
+        with pytest.raises(ValueError, match="point_indices") as neg_exc:
+            ridx.extract_points([0], [-3])
+        assert "flat_indices" not in str(neg_exc.value)
+
+    assert closed_calls == [1]
+    with pytest.raises(ValueError, match="closed RemoteGribIndex"):
+        ridx.raw_message_bytes(0)
+
+
+def test_missing_sidecar_error_hints_and_chaining(tmp_path: Path) -> None:
+    import asyncio
+    import urllib.error
+
+    msg = _make_grib2_message("t", 270.0, step=0, level=500, ni=10, nj=10)
+    server, _, _, base_url = _start_range_server({"/nosidecar.grib2": msg})
+    url = f"{base_url}/nosidecar.grib2"
+    try:
+        for label, call in (
+            ("open_remote", lambda: gribx.open_remote(url)),
+            ("open_remote_async", lambda: asyncio.run(gribx.open_remote_async(url))),
+            (
+                "download_remote_grib",
+                lambda: gribx.download_remote_grib(url, tmp_path / "sync_out.grib2"),
+            ),
+            (
+                "download_remote_grib_async",
+                lambda: asyncio.run(gribx.download_remote_grib_async(url, tmp_path / "async_out.grib2")),
+            ),
+        ):
+            with pytest.raises(FileNotFoundError) as exc_info:
+                call()
+            err_text = str(exc_info.value)
+            assert url in err_text, f"{label}: missing URL in {err_text!r}"
+            assert "header_probe=True" in err_text, f"{label}: missing header_probe hint in {err_text!r}"
+            assert "index_url" in err_text, f"{label}: missing index_url hint in {err_text!r}"
+            assert isinstance(exc_info.value.__cause__, urllib.error.HTTPError), (
+                f"{label}: expected HTTPError __cause__, got {exc_info.value.__cause__!r}"
+            )
+    finally:
+        server.shutdown()
+        server.server_close()

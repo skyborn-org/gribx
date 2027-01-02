@@ -852,6 +852,7 @@ def inspect_grib_prefix(
     include_coords: bool = True,
     has_jump_info: bool = False,
     sub_index: int = 0,
+    include_grid_spec: bool = False,
 ) -> dict[str, Any]: ...
 def plan_prefix_byte_ranges(
     prefix_bytes: bytes | bytearray | memoryview,
