@@ -17,7 +17,7 @@
   <script>
     (function () {
       try {
-        var saved = localStorage.getItem('gribx-theme');
+        var saved = localStorage.getItem('gribx-theme') || localStorage.getItem('gribx-atlas-theme');
         var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
         document.documentElement.setAttribute('data-theme', saved || (prefersDark ? 'dark' : 'light'));
         var savedContrast = localStorage.getItem('gribx-contrast');
@@ -378,6 +378,30 @@
             </div>
           </div>
 
+          <div id="guide-grid" class="guide-grid" aria-label="Deep-dive guides" data-reveal>
+            <a class="guide-card" href="reference/guides/quickstart/">
+              <div class="guide-card__top hud-label"><span>GUIDE 01</span><span>→</span></div>
+              <div>
+                <div class="guide-card__title">Quickstart &amp; Usage</div>
+                <p class="guide-card__desc" data-i18n="guide.quickstart">Install prebuilt wheels, open multi-grid GRIB datasets in xarray, decode batches, and write GRIB2.</p>
+              </div>
+            </a>
+            <a class="guide-card" href="reference/guides/architecture/">
+              <div class="guide-card__top hud-label"><span>GUIDE 02</span><span>→</span></div>
+              <div>
+                <div class="guide-card__title">Architecture</div>
+                <p class="guide-card__desc" data-i18n="guide.arch">4-crate pure-Rust workspace layering, embedded ecCodes registry, GribJump, and zero-C codecs.</p>
+              </div>
+            </a>
+            <a class="guide-card" href="reference/guides/planner-and-writing/">
+              <div class="guide-card__top hud-label"><span>GUIDE 03</span><span>→</span></div>
+              <div>
+                <div class="guide-card__title">Planner, Writer &amp; Lakehouse</div>
+                <p class="guide-card__desc" data-i18n="guide.planner">Dynamic resource_budget() limits, streaming GribWriter, SQLite GribCatalog, and virtual references.</p>
+              </div>
+            </a>
+          </div>
+
           <div class="atlas-banner" data-reveal>
             <div>
               <span class="hud-label" data-i18n="atlas.eyebrow">INTERACTIVE ARCHITECTURE &amp; FEATURE ATLAS</span>
@@ -408,6 +432,33 @@
           <div class="section-head" data-reveal>
             <h2 class="display-title" data-i18n="get.title">Install <span class="accent">in seconds.</span></h2>
             <p class="section-lead" data-i18n="get.lead">Prebuilt wheels for macOS, Linux, and Windows. Only numpy and xarray required.</p>
+          </div>
+
+          <div class="cli-panel" data-reveal>
+            <h3 class="split-panel__head hud-label" data-i18n="cli.head">18 PURE-RUST CLI SUBCOMMANDS (GRIBX)</h3>
+            <p class="cell-desc" data-i18n="cli.desc">
+              Zero-subprocess binary entrypoints installed alongside the Python wheel for header inspection, filtering, repacking, catalog indexing, and NetCDF conversion:
+            </p>
+            <div id="cli-chips" class="cli-chips">
+              <a class="cli-chip" href="reference/cli/ls/">ls</a>
+              <a class="cli-chip" href="reference/cli/dump/">dump</a>
+              <a class="cli-chip" href="reference/cli/copy/">copy</a>
+              <a class="cli-chip" href="reference/cli/filter/">filter</a>
+              <a class="cli-chip" href="reference/cli/compare/">compare</a>
+              <a class="cli-chip" href="reference/cli/repack/">repack</a>
+              <a class="cli-chip" href="reference/cli/nearest/">nearest</a>
+              <a class="cli-chip" href="reference/cli/count/">count</a>
+              <a class="cli-chip" href="reference/cli/set/">set</a>
+              <a class="cli-chip" href="reference/cli/get-data/">get-data</a>
+              <a class="cli-chip" href="reference/cli/stats/">stats</a>
+              <a class="cli-chip" href="reference/cli/to-netcdf/">to-netcdf</a>
+              <a class="cli-chip" href="reference/cli/from-netcdf/">from-netcdf</a>
+              <a class="cli-chip" href="reference/cli/validate/">validate</a>
+              <a class="cli-chip" href="reference/cli/catalog/">catalog</a>
+              <a class="cli-chip" href="reference/cli/info/">info</a>
+              <a class="cli-chip" href="reference/cli/doctor/">doctor</a>
+              <a class="cli-chip" href="reference/cli/probe-remote/">probe-remote</a>
+            </div>
           </div>
 
           <div class="split-grid">

@@ -102,6 +102,9 @@
       'fmt.lead': 'Pure-Rust codecs for standard WMO grids, spectral harmonics, and compressed data sections.',
       'fmt.packHead': 'PACKING TEMPLATES',
       'fmt.gridHead': 'GRID PROJECTIONS',
+      'guide.quickstart': 'Install prebuilt wheels, open multi-grid GRIB datasets in xarray, decode batches, and write GRIB2.',
+      'guide.arch': '4-crate pure-Rust workspace layering, embedded ecCodes registry, GribJump, and zero-C codecs.',
+      'guide.planner': 'Dynamic resource_budget() limits, streaming GribWriter, SQLite GribCatalog, and virtual references.',
       'atlas.eyebrow': 'INTERACTIVE ARCHITECTURE &amp; FEATURE ATLAS',
       'atlas.title': 'Explore all 4 Rust crates, WMO templates, GribJump, GribWriter &amp; 18 CLI commands',
       'atlas.desc': 'Inspect crate dependencies, GRIB1/GRIB2 codecs, GribCatalog, resource planner budgets, and Polytope/Arrow bridges on a zoomable blueprint canvas.',
@@ -110,6 +113,8 @@
       'eye.getitMeta': 'PYPI · DOCS · APACHE-2.0',
       'get.title': 'Install <span class="accent">in seconds.</span>',
       'get.lead': 'Prebuilt wheels for macOS, Linux, and Windows. Only numpy and xarray required.',
+      'cli.head': '18 PURE-RUST CLI SUBCOMMANDS (GRIBX)',
+      'cli.desc': 'Zero-subprocess binary entrypoints installed alongside the Python wheel for header inspection, filtering, repacking, catalog indexing, and NetCDF conversion:',
       'get.pkgHead': 'PYTHON PACKAGE',
       'get.extraDesc': 'Self-contained Rust wheel (&lt;=3.5 MiB) with embedded ecCodes 2.51.0 WMO &amp; MARS tables — zero C libraries or external binaries required.',
       'get.resHead': 'RESOURCES',
@@ -202,6 +207,9 @@
       'fmt.lead': '纯 Rust 原生覆盖主流 WMO 网格投影、球谐系数与压缩编码模板。',
       'fmt.packHead': '数据打包模板',
       'fmt.gridHead': '网格投影几何',
+      'guide.quickstart': '安装预编译轮子、使用 xarray 读取多网格 GRIB 数据集、批量解码与写出 GRIB2。',
+      'guide.arch': '4 大纯 Rust Crate 架构分层、内置 ecCodes 注册表、GribJump 与零 C 编解码器。',
+      'guide.planner': '动态 resource_budget() 预算控制、流式 GribWriter、SQLite GribCatalog 与虚拟引用。',
       'atlas.eyebrow': '交互式架构全景图谱',
       'atlas.title': '在交互式蓝图中探索 4 大 Rust Crate、WMO 模板、GribJump、GribWriter 与 18 条 CLI',
       'atlas.desc': '在可缩放迷宫蓝图中检视 Crate 依赖通路、GRIB1/GRIB2 编解码器、GribCatalog、资源规划器预算及 Polytope/Arrow 桥接。',
@@ -210,6 +218,8 @@
       'eye.getitMeta': 'PYPI · 在线文档 · APACHE-2.0',
       'get.title': '几秒即可 <span class="accent">安装就绪。</span>',
       'get.lead': '提供 macOS、Linux 与 Windows 预编译轮子，仅需 numpy 与 xarray。',
+      'cli.head': '18 条纯 RUST CLI 子命令（GRIBX）',
+      'cli.desc': '随 Python 轮子一并安装的零子进程原生命令行工具，覆盖报文检视、规则过滤、重打包、目录索引与 NetCDF 互转：',
       'get.pkgHead': 'PYTHON 安装包',
       'get.extraDesc': '&lt;=3.5 MiB 自包含纯 Rust 轮子，内置完整 ecCodes 2.51.0 WMO 与 MARS 参数表，无需安装任何 C 库或外部二进制依赖。',
       'get.resHead': '文档与源码',
@@ -407,6 +417,7 @@
     document.documentElement.setAttribute('data-theme', state.theme);
     try {
       localStorage.setItem('gribx-theme', state.theme);
+      localStorage.setItem('gribx-atlas-theme', state.theme);
     } catch (e) {}
 
     var benchPlate = document.getElementById('bench-plate');
@@ -1371,6 +1382,38 @@
       updateSectionMarks();
       scheduleUpdate();
     }, { passive: true });
+
+    if (typeof window.fetch === 'function') {
+      window.fetch('docs-manifest.json').then(function (res) {
+        return res.ok ? res.json() : null;
+      }).then(function (manifest) {
+        if (!manifest) return;
+        var guideGrid = document.getElementById('guide-grid');
+        if (guideGrid && Array.isArray(manifest.guides)) {
+          manifest.guides.forEach(function (g, idx) {
+            if (guideGrid.querySelector('a[href="' + g.url + '"]')) return;
+            var a = document.createElement('a');
+            a.className = 'guide-card';
+            a.href = g.url;
+            a.innerHTML =
+              '<div class="guide-card__top hud-label"><span>GUIDE ' + String(idx + 1).padStart(2, '0') + '</span><span>→</span></div>' +
+              '<div><div class="guide-card__title">' + escapeHtml(g.title) + '</div></div>';
+            guideGrid.appendChild(a);
+          });
+        }
+        var cliChips = document.getElementById('cli-chips');
+        if (cliChips && Array.isArray(manifest.cli_commands)) {
+          manifest.cli_commands.forEach(function (c) {
+            if (cliChips.querySelector('a[href="' + c.url + '"]')) return;
+            var a = document.createElement('a');
+            a.className = 'cli-chip';
+            a.href = c.url;
+            a.textContent = c.name;
+            cliChips.appendChild(a);
+          });
+        }
+      }).catch(function () {});
+    }
   }
 
   if (document.readyState === 'loading') {
