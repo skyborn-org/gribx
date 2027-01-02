@@ -191,105 +191,89 @@ fn run_detached_batches(
 ) -> PyResult<usize> {
     let inner_arc = Arc::clone(&writer.inner);
     let prog_arc = Arc::clone(&writer.progress_stderr);
-    let cb_opt = writer.progress_cb.as_ref().map(|c| c.clone_ref(py));
+    let has_cb = writer.progress_cb.is_some();
     let start_t = writer.start_time;
-    let mut cb_py_err: Option<PyErr> = None;
-    let res = detach_scoped(py, || -> Result<usize, EncodeError> {
-        let mut guard = inner_arc.lock().map_err(|_| EncodeError::EncodingFailed {
-            msg: "GribWriter mutex poisoned".to_string(),
-        })?;
-        let sw = guard
-            .as_mut()
-            .ok_or_else(|| EncodeError::InvalidParameter {
-                msg: "I/O operation on closed GribWriter".to_string(),
+    let res = detach_scoped(
+        py,
+        || -> Result<(usize, Vec<WriteProgress>), EncodeError> {
+            let mut guard = inner_arc.lock().map_err(|_| EncodeError::EncodingFailed {
+                msg: "GribWriter mutex poisoned".to_string(),
             })?;
-        if batches.is_empty() {
-            return Ok(0);
-        }
-        let mut prog_guard = prog_arc.lock().map_err(|_| EncodeError::EncodingFailed {
-            msg: "GribWriter progress mutex poisoned".to_string(),
-        })?;
-        let has_prog = prog_guard.is_some() || cb_opt.is_some();
-        let mut on_wave = |done: usize, raw_b: u64, comp_b: u64| -> Result<(), EncodeError> {
-            emit_writer_progress(
-                &mut prog_guard,
-                cb_opt.as_ref(),
-                start_t,
-                done,
-                raw_b,
-                comp_b,
-                &mut cb_py_err,
-            )
-        };
-        let mut total = 0usize;
-        for batch in &batches {
-            match batch {
-                DetachedBatch::Grib2(g2_jobs) => {
-                    total += sw.write_jobs_grib2_with_progress(
-                        g2_jobs,
-                        DEFAULT_WRITE_WAVEFRONT_BYTES,
-                        bundle_submessages,
-                        has_prog.then_some(&mut on_wave),
-                    )?;
+            let sw = guard
+                .as_mut()
+                .ok_or_else(|| EncodeError::InvalidParameter {
+                    msg: "I/O operation on closed GribWriter".to_string(),
+                })?;
+            if batches.is_empty() {
+                return Ok((0, Vec::new()));
+            }
+            let mut prog_guard = prog_arc.lock().map_err(|_| EncodeError::EncodingFailed {
+                msg: "GribWriter progress mutex poisoned".to_string(),
+            })?;
+            let has_prog = prog_guard.is_some() || has_cb;
+            let mut pending_cb: Vec<WriteProgress> = Vec::new();
+            let mut on_wave = |done: usize, raw_b: u64, comp_b: u64| -> Result<(), EncodeError> {
+                if let Some(ref mut rep) = *prog_guard {
+                    rep.update(done, raw_b, comp_b);
+                } else if has_cb {
+                    pending_cb.push(WriteProgress {
+                        messages_done: done,
+                        messages_total: None,
+                        raw_bytes: raw_b,
+                        compressed_bytes: comp_b,
+                        elapsed_s: start_t.elapsed().as_secs_f64(),
+                        done: false,
+                    });
                 }
-                DetachedBatch::Grib2WithPool { jobs, pool } => {
-                    total += sw.write_jobs_grib2_with_pool(
-                        jobs,
-                        pool,
-                        bundle_submessages,
-                        has_prog.then_some(&mut on_wave),
-                    )?;
-                }
-                DetachedBatch::Grib1(g1_jobs) => {
-                    if bundle_submessages {
-                        return Err(EncodeError::InvalidParameter {
-                            msg: "bundle_submessages=True is only supported for GRIB edition 2"
-                                .to_string(),
-                        });
+                Ok(())
+            };
+            let mut total = 0usize;
+            for batch in &batches {
+                match batch {
+                    DetachedBatch::Grib2(g2_jobs) => {
+                        total += sw.write_jobs_grib2_with_progress(
+                            g2_jobs,
+                            DEFAULT_WRITE_WAVEFRONT_BYTES,
+                            bundle_submessages,
+                            has_prog.then_some(&mut on_wave),
+                        )?;
                     }
-                    total += sw.write_jobs_grib1_with_progress(
-                        g1_jobs,
-                        64,
-                        has_prog.then_some(&mut on_wave),
-                    )?;
+                    DetachedBatch::Grib2WithPool { jobs, pool } => {
+                        total += sw.write_jobs_grib2_with_pool(
+                            jobs,
+                            pool,
+                            bundle_submessages,
+                            has_prog.then_some(&mut on_wave),
+                        )?;
+                    }
+                    DetachedBatch::Grib1(g1_jobs) => {
+                        if bundle_submessages {
+                            return Err(EncodeError::InvalidParameter {
+                                msg: "bundle_submessages=True is only supported for GRIB edition 2"
+                                    .to_string(),
+                            });
+                        }
+                        total += sw.write_jobs_grib1_with_progress(
+                            g1_jobs,
+                            64,
+                            has_prog.then_some(&mut on_wave),
+                        )?;
+                    }
                 }
             }
+            drop(prog_guard);
+            drop(guard);
+            Ok((total, pending_cb))
+        },
+    );
+    let (total, pending_cb) = res.map_err(encode_err_to_py)?;
+    if let Some(ref cb) = writer.progress_cb {
+        for prog in pending_cb {
+            let d = write_progress_to_pydict(py, prog)?;
+            cb.call1(py, (d,))?;
         }
-        Ok(total)
-    });
-    if let Some(py_err) = cb_py_err {
-        return Err(py_err);
     }
-    res.map_err(encode_err_to_py)
-}
-
-fn emit_writer_progress(
-    prog_guard: &mut Option<ProgressReporter>,
-    cb_opt: Option<&Py<PyAny>>,
-    start_t: Instant,
-    done: usize,
-    raw_b: u64,
-    comp_b: u64,
-    cb_py_err: &mut Option<PyErr>,
-) -> Result<(), EncodeError> {
-    if let Some(ref mut rep) = *prog_guard {
-        rep.update(done, raw_b, comp_b);
-    } else if let Some(cb) = cb_opt {
-        call_py_progress_detached(
-            cb,
-            WriteProgress {
-                messages_done: done,
-                messages_total: None,
-                raw_bytes: raw_b,
-                compressed_bytes: comp_b,
-                elapsed_s: start_t.elapsed().as_secs_f64(),
-                done: false,
-            },
-            cb_py_err,
-        )
-        .map_err(|msg| EncodeError::InvalidParameter { msg })?;
-    }
-    Ok(())
+    Ok(total)
 }
 
 fn extract_bytes_like<'py>(
