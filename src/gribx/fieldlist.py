@@ -1155,7 +1155,10 @@ class Field:
         from ._repr import display_path, render_html_card
 
         meta = self._raw_meta()
-        shape = self.shape
+        try:
+            shape: tuple[int, ...] | None = self.shape
+        except (KeyError, TypeError, ValueError):
+            shape = None
         sn = str(meta.get("shortName", "?"))
         tol = meta.get("typeOfLevel", "?")
         lvl = meta.get("level", "?")
@@ -1187,7 +1190,8 @@ class Field:
         grid_type = meta.get("gridType")
         if grid_type:
             fields.append(("gridType", str(grid_type)))
-        fields.append(("shape", str(shape)))
+        if shape is not None:
+            fields.append(("shape", str(shape)))
         src_label = display_path(self.source)
         if src_label:
             fields.append(("source", src_label))
