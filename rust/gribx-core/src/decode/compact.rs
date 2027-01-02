@@ -7,6 +7,8 @@
 //! - Arrow decode produces `n_total` contiguous values plus `Option<Vec<u8>>` (`None` when
 //!   `null_count == 0`) ready for zero-copy Arrow C Data Interface export.
 
+use std::sync::{Arc, OnceLock};
+
 use crate::bitstream::{
     codes_pow10, codes_pow2, f32_be, ibm_to_f64, signed2, u16_be, u32_be, OutputSlice,
 };
@@ -18,8 +20,9 @@ use crate::decode::grib1::{decode_grib1_second_order_to_ints, decode_ieee_slice}
 use crate::decode::grib2::{decode_grib2_complex_to_ints, ComplexInts};
 use crate::decode::jump::{
     build_jump_plan, expand_logical_ranges, for_each_complex_range_sample,
-    for_each_complex_range_sample_i128, scale_i64_sample, submessage_bitmap, unpack_ieee_ranges,
-    unpack_simple_ranges, validate_ranges, BitmapJumpIndex, ComplexGroupIndex, JumpPlan, RangeSpec,
+    for_each_complex_range_sample_i128, get_or_build_jump_plan, scale_i64_sample,
+    submessage_bitmap, unpack_ieee_ranges, unpack_simple_ranges, validate_ranges, BitmapJumpIndex,
+    ComplexGroupIndex, JumpPlan, RangeSpec,
 };
 use crate::decode::legacy_packing::{decode_grib2_matrix, decode_grib2_second_order_inner};
 use crate::decode::scanning::{
@@ -28,7 +31,7 @@ use crate::decode::scanning::{
 use crate::decode::{decode_submessage, decoded_value_count, DecodeOptions};
 use crate::error::DecodeError;
 use crate::grid::GridInfo;
-use crate::header::SubmessageRef;
+use crate::header::{GribFile, SubmessageMeta, SubmessageRef};
 
 /// Output floating-point precision for compact and Arrow decodes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1982,6 +1985,112 @@ pub fn decode_grib_ranges_arrow(
     )
 }
 
+/// Prefetch and decode a slice of submessage indices into Arrow buffers in parallel.
+///
+/// Honors `crate::parallel::run_with_scoped_threads`, preserves exact `msg_indices` order,
+/// avoids Rayon dispatch when `msg_indices.len() <= 1`, and reports the lowest-index error
+/// deterministically when one or more submessages fail to decode.
+pub fn decode_submessage_arrow_batch(
+    file: &GribFile,
+    metas: &[SubmessageMeta],
+    orig_indices: Option<&[usize]>,
+    msg_indices: &[usize],
+    opts: DecodeOptions,
+    dtype: CompactDtype,
+) -> Result<Vec<ArrowDecodeResult>, DecodeError> {
+    if msg_indices.is_empty() {
+        return Ok(Vec::new());
+    }
+    let subs = file.submessages();
+    let decode_one = |msg_idx: usize| -> Result<ArrowDecodeResult, DecodeError> {
+        let meta = metas.get(msg_idx).ok_or_else(|| DecodeError::InvalidData {
+            msg: format!(
+                "submessage index {msg_idx} out of range (len={})",
+                metas.len()
+            ),
+        })?;
+        let file_idx = match orig_indices {
+            Some(map) => *map.get(msg_idx).ok_or_else(|| DecodeError::InvalidData {
+                msg: format!(
+                    "orig_indices index {msg_idx} out of range (len={})",
+                    map.len()
+                ),
+            })?,
+            None => msg_idx,
+        };
+        let sub = subs.get(file_idx).ok_or_else(|| DecodeError::InvalidData {
+            msg: format!("file submessage index {file_idx} out of range"),
+        })?;
+        file.prefetch_submessage_index(file_idx);
+        decode_submessage_arrow(
+            file.submessage_bytes(file_idx),
+            sub,
+            &meta.grid,
+            opts,
+            dtype,
+        )
+    };
+
+    if msg_indices.len() == 1 {
+        return Ok(vec![decode_one(msg_indices[0])?]);
+    }
+
+    crate::parallel::run_with_scoped_threads(|| {
+        crate::parallel::par_try_collect(msg_indices.len(), 1, |i| decode_one(msg_indices[i]))
+    })
+}
+
+/// Resolve or build cached [`JumpPlan`] entries and decode requested `ranges` across multiple
+/// submessages into Arrow buffers in parallel.
+///
+/// Honors `crate::parallel::run_with_scoped_threads`, preserves exact `msg_indices` order,
+/// avoids Rayon dispatch when `msg_indices.len() <= 1`, and reports the lowest-index error
+/// deterministically when one or more submessages fail to decode.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public batch Arrow range decoder takes file backing, metadata, cached jump plans, message indices, decode options, ranges, and target dtype"
+)]
+pub fn decode_grib_ranges_arrow_batch(
+    file: &GribFile,
+    metas: &[SubmessageMeta],
+    orig_indices: Option<&[usize]>,
+    plans: &[OnceLock<Arc<JumpPlan>>],
+    msg_indices: &[usize],
+    opts: DecodeOptions,
+    ranges: &[RangeSpec],
+    dtype: CompactDtype,
+) -> Result<Vec<ArrowDecodeResult>, DecodeError> {
+    if msg_indices.is_empty() {
+        return Ok(Vec::new());
+    }
+    let subs = file.submessages();
+    let decode_one = |msg_idx: usize| -> Result<ArrowDecodeResult, DecodeError> {
+        let plan = get_or_build_jump_plan(file, metas, orig_indices, plans, msg_idx)?;
+        let file_idx = match orig_indices {
+            Some(map) => map[msg_idx],
+            None => msg_idx,
+        };
+        let sub = &subs[file_idx];
+        decode_grib_ranges_arrow(
+            file.submessage_bytes(file_idx),
+            sub,
+            &metas[msg_idx].grid,
+            Some(plan),
+            opts,
+            ranges,
+            dtype,
+        )
+    };
+
+    if msg_indices.len() == 1 {
+        return Ok(vec![decode_one(msg_indices[0])?]);
+    }
+
+    crate::parallel::run_with_scoped_threads(|| {
+        crate::parallel::par_try_collect(msg_indices.len(), 1, |i| decode_one(msg_indices[i]))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2336,5 +2445,255 @@ mod tests {
             };
             assert_eq!(cvals, expected);
         }
+    }
+
+    fn build_multi_message_fixture(n_msgs: usize) -> (GribFile, Vec<SubmessageMeta>) {
+        let ni = 8u32;
+        let nj = 6u32;
+        let n = (ni * nj) as usize;
+        let mut raw = Vec::new();
+        for m in 0..n_msgs {
+            let mut vals: Vec<f64> = (0..n)
+                .map(|i| 250.0 + m as f64 * 5.0 + i as f64 * 0.25)
+                .collect();
+            if m % 2 == 0 {
+                vals[0] = f64::NAN;
+                vals[7] = f64::NAN;
+                vals[n - 1] = f64::NAN;
+            }
+            let spec = Grib2EncodeSpec {
+                grid: regular_grid_spec(ni, nj, false),
+                ..Default::default()
+            };
+            let packing = PackingSpec::Simple {
+                bits_per_value: 16,
+                decimal_scale_factor: 0,
+            };
+            let msg = encode_grib2_message(InputValues::F64(&vals), &spec, packing).unwrap();
+            raw.extend_from_slice(&msg);
+        }
+        let gf = GribFile::from_bytes(raw);
+        let reg = gribx_registry::Registry::global();
+        let metas: Vec<SubmessageMeta> = gf
+            .submessages()
+            .iter()
+            .enumerate()
+            .map(|(i, sub)| {
+                crate::header::extract_submessage_meta(
+                    gf.submessage_bytes(i),
+                    sub,
+                    reg,
+                    false,
+                    false,
+                )
+            })
+            .collect();
+        (gf, metas)
+    }
+
+    fn assert_arrow_result_bit_exact(a: &ArrowDecodeResult, b: &ArrowDecodeResult) {
+        assert_eq!(a.n_total, b.n_total);
+        assert_eq!(a.null_count, b.null_count);
+        assert_eq!(a.validity_bitmap, b.validity_bitmap);
+        match (&a.values, &b.values) {
+            (CompactValues::F32(va), CompactValues::F32(vb)) => {
+                assert_eq!(va.len(), vb.len());
+                for (i, (&x, &y)) in va.iter().zip(vb.iter()).enumerate() {
+                    assert_eq!(x.to_bits(), y.to_bits(), "f32 bit mismatch at {i}");
+                }
+            }
+            (CompactValues::F64(va), CompactValues::F64(vb)) => {
+                assert_eq!(va.len(), vb.len());
+                for (i, (&x, &y)) in va.iter().zip(vb.iter()).enumerate() {
+                    assert_eq!(x.to_bits(), y.to_bits(), "f64 bit mismatch at {i}");
+                }
+            }
+            _ => panic!("mismatched CompactValues variants"),
+        }
+    }
+
+    #[test]
+    fn decode_submessage_arrow_batch_matches_serial_and_orig_indices() {
+        let (gf, metas) = build_multi_message_fixture(8);
+        let opts = DecodeOptions::default();
+
+        for dtype in [CompactDtype::F32, CompactDtype::F64] {
+            let empty = decode_submessage_arrow_batch(&gf, &metas, None, &[], opts, dtype).unwrap();
+            assert!(empty.is_empty());
+
+            let all_indices: Vec<usize> = (0..metas.len()).collect();
+            let batch = decode_submessage_arrow_batch(&gf, &metas, None, &all_indices, opts, dtype)
+                .unwrap();
+            assert_eq!(batch.len(), metas.len());
+            for (i, res) in batch.iter().enumerate() {
+                let serial = decode_submessage_arrow(
+                    gf.submessage_bytes(i),
+                    &gf.submessages()[i],
+                    &metas[i].grid,
+                    opts,
+                    dtype,
+                )
+                .unwrap();
+                assert_arrow_result_bit_exact(res, &serial);
+            }
+
+            // Verify orig_indices remapping (reverse order)
+            let orig: Vec<usize> = (0..metas.len()).rev().collect();
+            let remapped_metas: Vec<SubmessageMeta> =
+                orig.iter().map(|&idx| metas[idx].clone()).collect();
+            let remapped = decode_submessage_arrow_batch(
+                &gf,
+                &remapped_metas,
+                Some(&orig),
+                &all_indices,
+                opts,
+                dtype,
+            )
+            .unwrap();
+            for (i, res) in remapped.iter().enumerate() {
+                let file_idx = orig[i];
+                let serial = decode_submessage_arrow(
+                    gf.submessage_bytes(file_idx),
+                    &gf.submessages()[file_idx],
+                    &metas[file_idx].grid,
+                    opts,
+                    dtype,
+                )
+                .unwrap();
+                assert_arrow_result_bit_exact(res, &serial);
+            }
+        }
+    }
+
+    #[test]
+    fn decode_grib_ranges_arrow_batch_matches_serial_and_caches_plans() {
+        let (gf, metas) = build_multi_message_fixture(8);
+        let opts = DecodeOptions::default();
+        let ranges = [
+            RangeSpec { start: 0, len: 5 },
+            RangeSpec { start: 10, len: 6 },
+            RangeSpec { start: 40, len: 8 },
+        ];
+        let all_indices: Vec<usize> = (0..metas.len()).collect();
+
+        for dtype in [CompactDtype::F32, CompactDtype::F64] {
+            let plans: Vec<OnceLock<Arc<JumpPlan>>> =
+                (0..metas.len()).map(|_| OnceLock::new()).collect();
+            let empty = decode_grib_ranges_arrow_batch(
+                &gf,
+                &metas,
+                None,
+                &plans,
+                &[],
+                opts,
+                &ranges,
+                dtype,
+            )
+            .unwrap();
+            assert!(empty.is_empty());
+
+            let batch = decode_grib_ranges_arrow_batch(
+                &gf,
+                &metas,
+                None,
+                &plans,
+                &all_indices,
+                opts,
+                &ranges,
+                dtype,
+            )
+            .unwrap();
+            assert_eq!(batch.len(), metas.len());
+            for (i, res) in batch.iter().enumerate() {
+                assert!(plans[i].get().is_some(), "jump plan {i} should be cached");
+                let serial = decode_grib_ranges_arrow(
+                    gf.submessage_bytes(i),
+                    &gf.submessages()[i],
+                    &metas[i].grid,
+                    plans[i].get().map(Arc::as_ref),
+                    opts,
+                    &ranges,
+                    dtype,
+                )
+                .unwrap();
+                assert_arrow_result_bit_exact(res, &serial);
+            }
+        }
+    }
+
+    #[test]
+    fn arrow_batch_decoders_report_deterministic_first_error_and_respect_thread_cap() {
+        let (gf, metas) = build_multi_message_fixture(6);
+        let opts = DecodeOptions::default();
+        let ranges = [RangeSpec { start: 0, len: 4 }];
+        let plans: Vec<OnceLock<Arc<JumpPlan>>> =
+            (0..metas.len()).map(|_| OnceLock::new()).collect();
+
+        // Two distinct out-of-range errors at batch positions 2 and 4 -> position 2 (index 99) must win every time.
+        let bad_indices = [0, 1, 99, 3, 123, 5];
+        for _ in 0..8 {
+            let err_sub = decode_submessage_arrow_batch(
+                &gf,
+                &metas,
+                None,
+                &bad_indices,
+                opts,
+                CompactDtype::F64,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err_sub.contains("99"),
+                "expected lowest-index error (99), got: {err_sub}"
+            );
+
+            let err_rng = decode_grib_ranges_arrow_batch(
+                &gf,
+                &metas,
+                None,
+                &plans,
+                &bad_indices,
+                opts,
+                &ranges,
+                CompactDtype::F64,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err_rng.contains("99"),
+                "expected lowest-index range error (99), got: {err_rng}"
+            );
+        }
+
+        // Verify execution under an active scoped resource budget with max_threads=1.
+        let _guard =
+            crate::planner::ScopedBudgetGuard::push(crate::planner::ActiveResourceBudget {
+                max_mem_bytes: None,
+                num_workers: None,
+                max_threads: Some(1),
+                wavefront_bytes: None,
+                shared_mmap_bytes: 0,
+                extra_private_bytes: 0,
+                low_ram_ceiling_bytes: None,
+                max_wavefront_bytes: None,
+            });
+        assert_eq!(crate::planner::scoped_thread_cap(), Some(1));
+        let all_indices: Vec<usize> = (0..metas.len()).collect();
+        let capped_sub =
+            decode_submessage_arrow_batch(&gf, &metas, None, &all_indices, opts, CompactDtype::F32)
+                .unwrap();
+        let capped_rng = decode_grib_ranges_arrow_batch(
+            &gf,
+            &metas,
+            None,
+            &plans,
+            &all_indices,
+            opts,
+            &ranges,
+            CompactDtype::F32,
+        )
+        .unwrap();
+        assert_eq!(capped_sub.len(), metas.len());
+        assert_eq!(capped_rng.len(), metas.len());
     }
 }

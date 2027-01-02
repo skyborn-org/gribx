@@ -986,3 +986,329 @@ def test_arrow_stream_alternative_row_scanning_odd_row_alignment(j_consec: int) 
                 assert float(val) == pytest.approx(expected, abs=1e-4)
             if alt_flag:
                 np.testing.assert_allclose(cols["value"][:n], ds_vals.ravel(), atol=1e-4)
+
+
+def _corrupt_grib2_drt(msg: bytes, new_drt: int) -> bytes:
+    """Replace Section 5 Data Representation Template number (bytes 9..11) in a GRIB2 message."""
+    buf = bytearray(msg)
+    pos = 16  # skip Section 0
+    while pos + 5 <= len(buf):
+        if buf[pos : pos + 4] == b"7777":
+            break
+        sec_len = int.from_bytes(buf[pos : pos + 4], "big")
+        sec_num = buf[pos + 4]
+        if sec_num == 5:
+            buf[pos + 9 : pos + 11] = int(new_drt).to_bytes(2, "big")
+            return bytes(buf)
+        pos += sec_len
+    raise AssertionError("Section 5 not found in GRIB2 message")
+
+
+def _collect_full_stream_with_validity(stream: Any) -> dict[str, Any]:
+    """Read all columns plus null bitmap and null counts via the raw Arrow C Stream ABI."""
+    names = list(stream.schema_names)
+    cap = stream.__arrow_c_stream__()
+    cs = CArrowArrayStream.from_address(_PyCapsule_GetPointer(cap, b"arrow_array_stream"))
+    chunks: dict[str, list[Any]] = {n: [] for n in names}
+    val_valid_chunks: list[np.ndarray] = []
+    total_nulls = 0
+    try:
+        while True:
+            batch = CArrowArray()
+            assert cs.get_next(ctypes.byref(cs), ctypes.byref(batch)) == 0
+            if not bool(batch.release):
+                break
+            try:
+                n_rows = int(batch.length)
+                for ci, col_name in enumerate(names):
+                    ch = batch.children[ci].contents
+                    if col_name in ("msg_index", "point_index", "dataDate", "dataTime", "step"):
+                        arr = np.ctypeslib.as_array(
+                            (ctypes.c_int64 * n_rows).from_address(ch.buffers[1])
+                        ).copy()
+                        chunks[col_name].append(arr)
+                    elif col_name in ("latitude", "longitude", "level"):
+                        arr = np.ctypeslib.as_array(
+                            (ctypes.c_double * n_rows).from_address(ch.buffers[1])
+                        ).copy()
+                        chunks[col_name].append(arr)
+                    elif col_name in ("shortName", "typeOfLevel"):
+                        chunks[col_name].extend(_read_utf8_child(ch))
+                    elif col_name == "value":
+                        ctype = ctypes.c_float if stream.dtype == "float32" else ctypes.c_double
+                        arr = np.ctypeslib.as_array((ctype * n_rows).from_address(ch.buffers[1])).copy()
+                        chunks[col_name].append(arr)
+                        total_nulls += int(ch.null_count)
+                        if ch.buffers[0]:
+                            n_bytes = (n_rows + 7) // 8
+                            bmp = np.frombuffer(ctypes.string_at(ch.buffers[0], n_bytes), dtype=np.uint8)
+                            valid = np.unpackbits(bmp, bitorder="little", count=n_rows).astype(bool)
+                        else:
+                            valid = np.ones(n_rows, dtype=bool)
+                        val_valid_chunks.append(valid)
+            finally:
+                batch.release(ctypes.byref(batch))
+    finally:
+        cs.release(ctypes.byref(cs))
+        del cap
+
+    out: dict[str, Any] = {"_valid": np.concatenate(val_valid_chunks), "_null_count": total_nulls}
+    for k, v in chunks.items():
+        if k in ("shortName", "typeOfLevel"):
+            out[k] = v
+        else:
+            out[k] = np.concatenate(v)
+    return out
+
+
+def test_arrow_stream_parallel_batch_equivalence_and_budget_compliance() -> None:
+    ni, nj = 12, 8
+    n = ni * nj
+    raw_msgs: list[bytes] = []
+    for k in range(16):
+        vals = np.linspace(240.0 + k * 2.0, 300.0 + k * 2.0, n, dtype=np.float64)
+        if k % 3 == 0:
+            vals[[0, 5, 19, 47, n - 1]] = np.nan
+        meta = {
+            **_grid(ni, nj),
+            "shortName": "t" if k % 2 == 0 else "u",
+            "typeOfLevel": "isobaricInhPa",
+            "level": 500 + (k % 4) * 100,
+            "dataDate": 20240601,
+            "dataTime": 0,
+            "step": k * 3,
+        }
+        raw_msgs.append(gribx.encode_grib2_message(vals, meta, packing="ccsds", bits_per_value=16))
+    idx = GribIndex.from_bytes(b"".join(raw_msgs))
+    baseline = gribx.arrow_live_stream_count()
+    meta_keys = ["shortName", "typeOfLevel", "level", "dataDate", "dataTime", "step"]
+
+    gcoords = idx.grid_coordinates(0)
+    q_lats = [
+        float(gcoords["latitudes"][0]),
+        float(gcoords["latitudes"][2]),
+        float(gcoords["latitudes"][5]),
+        float(gcoords["latitudes"][7]),
+    ]
+    q_lons = [
+        float(gcoords["longitudes"][0]),
+        float(gcoords["longitudes"][5]),
+        float(gcoords["longitudes"][9]),
+        float(gcoords["longitudes"][11]),
+    ]
+
+    for dtype in ("float32", "float64"):
+        # 1. MultiMessage: batch_size=1 vs batch_size=8 (with coords + metadata)
+        ref_full = _collect_full_stream_with_validity(
+            gribx.decode_arrow_stream(
+                idx, dtype=dtype, include_coords=True, metadata_keys=meta_keys, batch_size=1
+            )
+        )
+        par_full = _collect_full_stream_with_validity(
+            gribx.decode_arrow_stream(
+                idx, dtype=dtype, include_coords=True, metadata_keys=meta_keys, batch_size=8
+            )
+        )
+        assert ref_full["_null_count"] == par_full["_null_count"]
+        assert np.array_equal(ref_full["_valid"], par_full["_valid"])
+        for col in (
+            "msg_index",
+            "point_index",
+            "latitude",
+            "longitude",
+            "level",
+            "dataDate",
+            "dataTime",
+            "step",
+        ):
+            assert np.array_equal(ref_full[col], par_full[col])
+        assert ref_full["shortName"] == par_full["shortName"]
+        assert ref_full["typeOfLevel"] == par_full["typeOfLevel"]
+        valid = ref_full["_valid"]
+        assert np.array_equal(
+            ref_full["value"][valid].view(np.uint32 if dtype == "float32" else np.uint64),
+            par_full["value"][valid].view(np.uint32 if dtype == "float32" else np.uint64),
+        )
+
+        # 2. PointExtraction: batch_size=1 vs batch_size=64
+        ref_pts = _collect_full_stream_with_validity(
+            gribx.extract_points_arrow_stream(
+                idx, q_lats, q_lons, dtype=dtype, include_coords=True, metadata_keys=meta_keys, batch_size=1
+            )
+        )
+        par_pts = _collect_full_stream_with_validity(
+            gribx.extract_points_arrow_stream(
+                idx, q_lats, q_lons, dtype=dtype, include_coords=True, metadata_keys=meta_keys, batch_size=64
+            )
+        )
+        assert ref_pts["_null_count"] == par_pts["_null_count"]
+        assert np.array_equal(ref_pts["_valid"], par_pts["_valid"])
+        for col in (
+            "msg_index",
+            "point_index",
+            "latitude",
+            "longitude",
+            "level",
+            "dataDate",
+            "dataTime",
+            "step",
+        ):
+            assert np.array_equal(ref_pts[col], par_pts[col])
+        assert ref_pts["shortName"] == par_pts["shortName"]
+        valid_pts = ref_pts["_valid"]
+        assert np.array_equal(
+            ref_pts["value"][valid_pts].view(np.uint32 if dtype == "float32" else np.uint64),
+            par_pts["value"][valid_pts].view(np.uint32 if dtype == "float32" else np.uint64),
+        )
+
+        # 3. Scoped resource_budget thread-cap compliance
+        for cap_threads in (1, 2):
+            with gribx.resource_budget(max_threads=cap_threads):
+                capped_full = _collect_full_stream_with_validity(
+                    gribx.decode_arrow_stream(
+                        idx, dtype=dtype, include_coords=False, metadata_keys=meta_keys, batch_size=8
+                    )
+                )
+                capped_pts = _collect_full_stream_with_validity(
+                    gribx.extract_points_arrow_stream(
+                        idx,
+                        q_lats,
+                        q_lons,
+                        dtype=dtype,
+                        include_coords=True,
+                        metadata_keys=meta_keys,
+                        batch_size=64,
+                    )
+                )
+            assert np.array_equal(capped_full["_valid"], ref_full["_valid"])
+            assert np.array_equal(capped_pts["_valid"], ref_pts["_valid"])
+
+    gc.collect()
+    assert gribx.arrow_live_stream_count() == baseline
+
+
+def test_arrow_stream_parallel_deterministic_first_error() -> None:
+    ni, nj = 8, 6
+    n = ni * nj
+    vals = np.linspace(250.0, 290.0, n, dtype=np.float64)
+    good = gribx.encode_grib2_message(
+        vals, {**_grid(ni, nj), "shortName": "t"}, packing="simple", bits_per_value=16
+    )
+    bad_first = _corrupt_grib2_drt(good, 65001)
+    bad_second = _corrupt_grib2_drt(good, 65002)
+    raw = b"".join([good, good, bad_first, good, bad_second, good])
+    idx = GribIndex.from_bytes(raw)
+    baseline = gribx.arrow_live_stream_count()
+
+    gcoords = idx.grid_coordinates(0)
+    q_lats = [float(gcoords["latitudes"][0]), float(gcoords["latitudes"][2])]
+    q_lons = [float(gcoords["longitudes"][0]), float(gcoords["longitudes"][3])]
+
+    for _ in range(5):
+        for stream in (
+            gribx.decode_arrow_stream(idx, dtype="float64", batch_size=6),
+            gribx.extract_points_arrow_stream(idx, q_lats, q_lons, dtype="float64", batch_size=6),
+        ):
+            cap = stream.__arrow_c_stream__()
+            cs = CArrowArrayStream.from_address(_PyCapsule_GetPointer(cap, b"arrow_array_stream"))
+            try:
+                batch = CArrowArray()
+                rc = cs.get_next(ctypes.byref(cs), ctypes.byref(batch))
+                assert rc != 0
+                assert not bool(batch.release)
+                err_bytes = cs.get_last_error(ctypes.byref(cs))
+                assert err_bytes is not None
+                err_msg = err_bytes.decode("utf-8")
+                assert "65001" in err_msg, f"expected lowest-index error (65001), got: {err_msg}"
+            finally:
+                cs.release(ctypes.byref(cs))
+                del cap, stream
+
+    gc.collect()
+    assert gribx.arrow_live_stream_count() == baseline
+
+
+def test_arrow_stream_parallel_multicore_speedup_regression() -> None:
+    import os
+    import time
+
+    if (os.cpu_count() or 1) < 2:
+        pytest.skip("requires >= 2 CPU cores")
+
+    ni, nj = 180, 91
+    n = ni * nj
+    rng = np.random.default_rng(7)
+    base = np.linspace(240.0, 310.0, n, dtype=np.float64)
+    grid = {
+        "gridType": "regular_ll",
+        "Ni": ni,
+        "Nj": nj,
+        "latitudeOfFirstGridPointInDegrees": 90.0,
+        "latitudeOfLastGridPointInDegrees": -90.0,
+        "longitudeOfFirstGridPointInDegrees": 0.0,
+        "longitudeOfLastGridPointInDegrees": 358.0,
+        "iDirectionIncrementInDegrees": 2.0,
+        "jDirectionIncrementInDegrees": 2.0,
+        "iScansNegatively": 0,
+        "jScansPositively": 0,
+        "jPointsAreConsecutive": 0,
+        "alternativeRowScanning": 0,
+    }
+    raw = b"".join(
+        gribx.encode_grib2_message(
+            base + rng.normal(0.0, 2.0, size=n),
+            {**grid, "shortName": "t", "step": i},
+            packing="ccsds",
+            bits_per_value=16,
+        )
+        for i in range(32)
+    )
+    idx = GribIndex.from_bytes(raw)
+    q_lats = np.linspace(-70.0, 70.0, 24)
+    q_lons = np.linspace(10.0, 340.0, 24)
+
+    def drain(stream: Any) -> int:
+        cap = stream.__arrow_c_stream__()
+        cs = CArrowArrayStream.from_address(_PyCapsule_GetPointer(cap, b"arrow_array_stream"))
+        rows = 0
+        try:
+            while True:
+                batch = CArrowArray()
+                assert cs.get_next(ctypes.byref(cs), ctypes.byref(batch)) == 0
+                if not bool(batch.release):
+                    break
+                rows += int(batch.length)
+                batch.release(ctypes.byref(batch))
+        finally:
+            cs.release(ctypes.byref(cs))
+            del cap
+        return rows
+
+    def min_ms(fn: Any, runs: int = 3) -> float:
+        fn()  # warmup
+        best = float("inf")
+        for _ in range(runs):
+            t0 = time.perf_counter()
+            fn()
+            best = min(best, (time.perf_counter() - t0) * 1000.0)
+        return best
+
+    with gribx.resource_budget(max_threads=1):
+        pts_serial_ms = min_ms(
+            lambda: drain(gribx.extract_points_arrow_stream(idx, q_lats, q_lons, batch_size=32))
+        )
+        full_serial_ms = min_ms(lambda: drain(gribx.decode_arrow_stream(idx, dtype="float32", batch_size=8)))
+
+    pts_parallel_ms = min_ms(
+        lambda: drain(gribx.extract_points_arrow_stream(idx, q_lats, q_lons, batch_size=32))
+    )
+    full_parallel_ms = min_ms(lambda: drain(gribx.decode_arrow_stream(idx, dtype="float32", batch_size=8)))
+
+    assert pts_parallel_ms < pts_serial_ms * 0.85, (
+        f"extract_points_arrow_stream did not speed up across cores: "
+        f"parallel={pts_parallel_ms:.2f}ms vs serial={pts_serial_ms:.2f}ms"
+    )
+    assert full_parallel_ms < full_serial_ms * 0.85, (
+        f"decode_arrow_stream did not speed up across cores: "
+        f"parallel={full_parallel_ms:.2f}ms vs serial={full_serial_ms:.2f}ms"
+    )
