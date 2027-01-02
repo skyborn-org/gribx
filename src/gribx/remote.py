@@ -431,10 +431,137 @@ def _effective_timeout(connect_timeout: float, read_timeout: float) -> float:
     return max(1e-3, min(float(connect_timeout), float(read_timeout)))
 
 
+_ALLOWED_HTTP_SCHEMES = frozenset({"http", "https"})
+_HOST_HEADER_SET = frozenset({"host"})
+_SENSITIVE_REDIRECT_HEADERS = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "x-amz-security-token",
+        "x-amz-date",
+        "x-amz-content-sha256",
+    }
+)
+_PROVIDER_RESIGN_STRIP_HEADERS = _SENSITIVE_REDIRECT_HEADERS | _HOST_HEADER_SET
+
+
+def _validate_http_url(url: str) -> urllib.parse.SplitResult:
+    """Validate that ``url`` uses http/https with a non-empty host and valid port."""
+    parsed = urllib.parse.urlsplit(url)
+    scheme = parsed.scheme.lower()
+    if scheme not in _ALLOWED_HTTP_SCHEMES or not parsed.netloc or not parsed.hostname:
+        raise urllib.error.URLError(
+            f"Unsupported URL scheme {parsed.scheme!r}: only http and https are allowed"
+        )
+    _ = parsed.port
+    return parsed
+
+
+def _url_origin(url: str) -> tuple[str, str, int | None]:
+    """Return normalized ``(scheme, hostname, effective_port)`` origin tuple."""
+    parsed = urllib.parse.urlsplit(url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    port = parsed.port
+    if port is None:
+        if scheme == "http":
+            port = 80
+        elif scheme == "https":
+            port = 443
+    return (scheme, host, port)
+
+
+def _is_cross_origin_or_downgrade(
+    from_origin: tuple[str, str, int | None],
+    to_origin: tuple[str, str, int | None],
+) -> bool:
+    """Return True when redirecting across origins or downgrading https -> http."""
+    if from_origin[0] == "https" and to_origin[0] == "http":
+        return True
+    return from_origin != to_origin
+
+
+def _strip_headers(headers: MutableMapping[str, str], names_lower: frozenset[str]) -> None:
+    """Remove all keys matching ``names_lower`` case-insensitively."""
+    for key in [k for k in headers if k.lower() in names_lower]:
+        del headers[key]
+
+
+class _SafeHTTPRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """HTTPRedirectHandler restricted to http/https that strips auth on cross-origin or downgrade."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: http.client.HTTPMessage,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        try:
+            _validate_http_url(newurl)
+        except (urllib.error.URLError, ValueError) as exc:
+            raise urllib.error.HTTPError(
+                newurl,
+                code,
+                f"{msg} - Redirection to url '{newurl}' is not allowed",
+                headers,
+                fp,
+            ) from exc
+
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+
+        orig_origin = _url_origin(req.full_url)
+        new_origin = _url_origin(newurl)
+        if orig_origin != new_origin:
+            _strip_headers(new_req.headers, _HOST_HEADER_SET)
+            _strip_headers(new_req.unredirected_hdrs, _HOST_HEADER_SET)
+
+        state = getattr(req, "_gribx_redirect_state", None)
+        was_suppressed = bool(getattr(req, "_gribx_auth_suppressed", False)) or bool(
+            isinstance(state, dict) and state.get("auth_suppressed")
+        )
+        suppressed = was_suppressed or _is_cross_origin_or_downgrade(orig_origin, new_origin)
+        if isinstance(state, dict):
+            state["auth_suppressed"] = suppressed
+            if suppressed:
+                state["header_provider"] = None
+            new_req._gribx_redirect_state = state  # type: ignore[attr-defined]
+        new_req._gribx_auth_suppressed = suppressed  # type: ignore[attr-defined]
+
+        if suppressed:
+            _strip_headers(new_req.headers, _SENSITIVE_REDIRECT_HEADERS)
+            _strip_headers(new_req.unredirected_hdrs, _SENSITIVE_REDIRECT_HEADERS)
+        elif isinstance(state, dict) and state.get("header_provider") is not None:
+            provider = state["header_provider"]
+            _strip_headers(new_req.headers, _PROVIDER_RESIGN_STRIP_HEADERS)
+            _strip_headers(new_req.unredirected_hdrs, _PROVIDER_RESIGN_STRIP_HEADERS)
+            base_hdrs = {k: v for k, v in new_req.headers.items()}
+            signed = provider(new_req.get_method(), newurl, base_hdrs)
+            for k, v in signed.items():
+                new_req.add_header(str(k), str(v))
+        return new_req
+
+
 def _build_opener(allow_env_proxy: bool) -> urllib.request.OpenerDirector:
-    if allow_env_proxy:
-        return urllib.request.build_opener()
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    opener = urllib.request.OpenerDirector()
+    handlers: list[urllib.request.BaseHandler] = [
+        urllib.request.ProxyHandler() if allow_env_proxy else urllib.request.ProxyHandler({}),
+        urllib.request.UnknownHandler(),
+        urllib.request.HTTPHandler(),
+        urllib.request.HTTPDefaultErrorHandler(),
+        _SafeHTTPRedirectHandler(),
+        urllib.request.HTTPErrorProcessor(),
+    ]
+    if hasattr(http.client, "HTTPSConnection"):
+        handlers.append(urllib.request.HTTPSHandler())
+    for handler in handlers:
+        opener.add_handler(handler)
+    return opener
 
 
 def _rewrite_s3_region_redirect(
@@ -447,7 +574,7 @@ def _rewrite_s3_region_redirect(
     if headers.get("location"):
         return None
     region = (headers.get("x-amz-bucket-region") or "").strip()
-    if not region:
+    if not region or not all(ch.isascii() and (ch.isalnum() or ch == "-") for ch in region):
         return None
     parsed = urllib.parse.urlsplit(url)
     host = parsed.hostname or ""
@@ -611,6 +738,9 @@ class _HttpKeepAliveClient:
         retry_backoff: float = _DEFAULT_RETRY_BACKOFF,
     ) -> tuple[bytes, int, dict[str, str]]:
         current_url = self._apply_cached_redirect(resolve_remote_url(url))
+        _validate_http_url(current_url)
+        current_origin = _url_origin(current_url)
+        auth_suppressed = False
         retries = max(0, int(max_retries))
         s3_redirected = False
         redirect_count = 0
@@ -619,126 +749,148 @@ class _HttpKeepAliveClient:
         while True:
             use_opener = self.allow_env_proxy
             if not use_opener:
-                parsed = urllib.parse.urlsplit(current_url)
+                parsed = _validate_http_url(current_url)
                 scheme = parsed.scheme.lower()
-                if scheme in ("http", "https") and parsed.netloc:
-                    path = parsed.path or "/"
-                    if parsed.query:
-                        path = f"{path}?{parsed.query}"
-                    headers: dict[str, str] = {"Connection": "keep-alive"}
-                    if byte_range is not None:
-                        headers["Range"] = f"bytes={byte_range[0]}-{byte_range[1]}"
-                    if self._header_provider is not None:
-                        signed = self._header_provider(method, current_url, headers)
-                        headers.update({str(k): str(v) for k, v in signed.items()})
-                    key = (scheme, parsed.netloc)
-                    for sock_try in range(2):
-                        with self._conns_lock:
-                            if self._closed:
-                                raise RuntimeError("HTTP keep-alive client is closed")
-                            conn = self._conns.get(key)
-                            reused_conn = conn is not None
-                            if conn is None:
-                                cls = (
-                                    http.client.HTTPSConnection
-                                    if scheme == "https"
-                                    else http.client.HTTPConnection
-                                )
-                                conn = cls(parsed.netloc, timeout=self.timeout)
-                                self._conns[key] = conn
-                        try:
-                            conn.request(method, path, headers=headers)
-                            resp = conn.getresponse()
-                            status = resp.status
-                            resp_headers = {k.lower(): v for k, v in resp.getheaders()}
-                            body = b"" if method == "HEAD" else resp.read()
-                            if resp.will_close:
-                                self._drop_conn(key, conn)
+                path = parsed.path or "/"
+                if parsed.query:
+                    path = f"{path}?{parsed.query}"
+                headers: dict[str, str] = {"Connection": "keep-alive"}
+                if byte_range is not None:
+                    headers["Range"] = f"bytes={byte_range[0]}-{byte_range[1]}"
+                if not auth_suppressed and self._header_provider is not None:
+                    signed = self._header_provider(method, current_url, headers)
+                    headers.update({str(k): str(v) for k, v in signed.items()})
+                if auth_suppressed:
+                    _strip_headers(headers, _SENSITIVE_REDIRECT_HEADERS)
+                key = (scheme, parsed.netloc)
+                for sock_try in range(2):
+                    with self._conns_lock:
+                        if self._closed:
+                            raise RuntimeError("HTTP keep-alive client is closed")
+                        conn = self._conns.get(key)
+                        reused_conn = conn is not None
+                        if conn is None:
+                            cls = (
+                                http.client.HTTPSConnection
+                                if scheme == "https"
+                                else http.client.HTTPConnection
+                            )
+                            conn = cls(parsed.netloc, timeout=self.timeout)
+                            self._conns[key] = conn
+                    try:
+                        conn.request(method, path, headers=headers)
+                        resp = conn.getresponse()
+                        status = resp.status
+                        resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+                        body = b"" if method == "HEAD" else resp.read()
+                        if resp.will_close:
+                            self._drop_conn(key, conn)
 
-                            if status == 301 and not s3_redirected:
-                                rewritten = _rewrite_s3_region_redirect(current_url, status, resp_headers)
-                                if rewritten is not None:
-                                    self._remember_redirect(current_url, rewritten)
-                                    current_url = rewritten
-                                    s3_redirected = True
-                                    break
-                            if 300 <= status < 400:
-                                if status == 304:
-                                    if byte_range is not None and body:
-                                        body = body[byte_range[0] : byte_range[1] + 1]
-                                    return body, status, resp_headers
-                                location = resp_headers.get("location")
-                                if status in (301, 302, 303, 307, 308) and location:
-                                    redirect_count += 1
-                                    if redirect_count > urllib.request.HTTPRedirectHandler.max_redirections:
-                                        raise urllib.error.HTTPError(
-                                            current_url,
-                                            status,
-                                            resp.reason,
-                                            resp.headers,
-                                            io.BytesIO(body),
-                                        )
-                                    current_url = urllib.parse.urljoin(current_url, location)
-                                    if status == 303:
-                                        method = "GET"
-                                    break
-                                raise urllib.error.HTTPError(
-                                    current_url, status, resp.reason, resp.headers, io.BytesIO(body)
-                                )
-                            if status in _TRANSIENT_HTTP_STATUSES:
-                                if attempt < retries:
-                                    delay = _compute_retry_delay(attempt, retry_backoff, resp_headers)
-                                    if delay > 0.0:
-                                        time.sleep(delay)
-                                    attempt += 1
-                                    break
-                                raise urllib.error.HTTPError(
-                                    current_url, status, resp.reason, resp.headers, io.BytesIO(body)
-                                )
-                            if status >= 400:
-                                raise urllib.error.HTTPError(
-                                    current_url, status, resp.reason, resp.headers, io.BytesIO(body)
-                                )
-                            if status == 200 and "content-length" not in resp_headers and body:
-                                resp_headers["content-length"] = str(len(body))
-                            if byte_range is not None and status == 200 and body:
-                                body = body[byte_range[0] : byte_range[1] + 1]
-                            return body, status, resp_headers
-                        except urllib.error.HTTPError:
+                        if status == 301 and not s3_redirected:
+                            rewritten = _rewrite_s3_region_redirect(current_url, status, resp_headers)
+                            if rewritten is not None:
+                                self._remember_redirect(current_url, rewritten)
+                                current_url = rewritten
+                                current_origin = _url_origin(current_url)
+                                s3_redirected = True
+                                break
+                        if 300 <= status < 400:
+                            if status == 304:
+                                if byte_range is not None and body:
+                                    body = body[byte_range[0] : byte_range[1] + 1]
+                                return body, status, resp_headers
+                            location = resp_headers.get("location")
+                            if status in (301, 302, 303, 307, 308) and location:
+                                redirect_count += 1
+                                if redirect_count > urllib.request.HTTPRedirectHandler.max_redirections:
+                                    raise urllib.error.HTTPError(
+                                        current_url,
+                                        status,
+                                        resp.reason,
+                                        resp.headers,
+                                        io.BytesIO(body),
+                                    )
+                                next_url = urllib.parse.urljoin(current_url, location.strip())
+                                try:
+                                    _validate_http_url(next_url)
+                                except (urllib.error.URLError, ValueError) as exc:
+                                    raise urllib.error.HTTPError(
+                                        next_url,
+                                        status,
+                                        f"{resp.reason} - Redirection to url {next_url!r} is not allowed",
+                                        resp.headers,
+                                        io.BytesIO(body),
+                                    ) from exc
+                                next_origin = _url_origin(next_url)
+                                if _is_cross_origin_or_downgrade(current_origin, next_origin):
+                                    auth_suppressed = True
+                                current_origin = next_origin
+                                current_url = next_url
+                                if status == 303:
+                                    method = "GET"
+                                break
+                            raise urllib.error.HTTPError(
+                                current_url, status, resp.reason, resp.headers, io.BytesIO(body)
+                            )
+                        if status in _TRANSIENT_HTTP_STATUSES:
+                            if attempt < retries:
+                                delay = _compute_retry_delay(attempt, retry_backoff, resp_headers)
+                                if delay > 0.0:
+                                    time.sleep(delay)
+                                attempt += 1
+                                break
+                            raise urllib.error.HTTPError(
+                                current_url, status, resp.reason, resp.headers, io.BytesIO(body)
+                            )
+                        if status >= 400:
+                            raise urllib.error.HTTPError(
+                                current_url, status, resp.reason, resp.headers, io.BytesIO(body)
+                            )
+                        if status == 200 and "content-length" not in resp_headers and body:
+                            resp_headers["content-length"] = str(len(body))
+                        if byte_range is not None and status == 200 and body:
+                            body = body[byte_range[0] : byte_range[1] + 1]
+                        return body, status, resp_headers
+                    except urllib.error.HTTPError:
+                        raise
+                    except TimeoutError:
+                        self._drop_conn(key, conn)
+                        raise
+                    except (http.client.HTTPException, OSError) as exc:
+                        self._drop_conn(key, conn)
+                        if isinstance(exc, socket.gaierror):
                             raise
-                        except TimeoutError:
-                            self._drop_conn(key, conn)
+                        if isinstance(exc, ssl.SSLError):
+                            if isinstance(exc, ssl.SSLEOFError) and reused_conn and sock_try == 0:
+                                continue
                             raise
-                        except (http.client.HTTPException, OSError) as exc:
-                            self._drop_conn(key, conn)
-                            if isinstance(exc, socket.gaierror):
-                                raise
-                            if isinstance(exc, ssl.SSLError):
-                                if isinstance(exc, ssl.SSLEOFError) and reused_conn and sock_try == 0:
-                                    continue
-                                raise
-                            if sock_try == 1:
-                                if _is_transient_transport_error(exc) and attempt < retries:
-                                    delay = _compute_retry_delay(attempt, retry_backoff)
-                                    if delay > 0.0:
-                                        time.sleep(delay)
-                                    attempt += 1
-                                    break
-                                raise
-                    if not use_opener:
-                        continue
-                else:
-                    use_opener = True
+                        if sock_try == 1:
+                            if _is_transient_transport_error(exc) and attempt < retries:
+                                delay = _compute_retry_delay(attempt, retry_backoff)
+                                if delay > 0.0:
+                                    time.sleep(delay)
+                                attempt += 1
+                                break
+                            raise
+                if not use_opener:
+                    continue
 
             if self._opener is None:
                 self._opener = _build_opener(self.allow_env_proxy)
             headers_fb: dict[str, str] = {}
             if byte_range is not None:
                 headers_fb["Range"] = f"bytes={byte_range[0]}-{byte_range[1]}"
-            if self._header_provider is not None:
+            if not auth_suppressed and self._header_provider is not None:
                 signed_fb = self._header_provider(method, current_url, headers_fb)
                 headers_fb.update({str(k): str(v) for k, v in signed_fb.items()})
+            if auth_suppressed:
+                _strip_headers(headers_fb, _SENSITIVE_REDIRECT_HEADERS)
+            redirect_state: dict[str, Any] = {
+                "auth_suppressed": auth_suppressed,
+                "header_provider": None if auth_suppressed else self._header_provider,
+            }
             req = urllib.request.Request(current_url, headers=headers_fb, method=method)
+            req._gribx_redirect_state = redirect_state  # type: ignore[attr-defined]
             try:
                 with self._opener.open(req, timeout=self.timeout) as resp:
                     status = int(getattr(resp, "status", 200))
@@ -750,12 +902,14 @@ class _HttpKeepAliveClient:
                     body = body[byte_range[0] : byte_range[1] + 1]
                 return body, status, resp_headers
             except urllib.error.HTTPError as exc:
+                auth_suppressed = auth_suppressed or bool(redirect_state.get("auth_suppressed"))
                 err_headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
                 if exc.code == 301 and not s3_redirected:
                     rewritten = _rewrite_s3_region_redirect(current_url, 301, err_headers)
                     if rewritten is not None:
                         self._remember_redirect(current_url, rewritten)
                         current_url = rewritten
+                        current_origin = _url_origin(current_url)
                         s3_redirected = True
                         continue
                 if exc.code in _TRANSIENT_HTTP_STATUSES and attempt < retries:
@@ -768,6 +922,7 @@ class _HttpKeepAliveClient:
             except TimeoutError:
                 raise
             except (http.client.HTTPException, OSError) as exc:
+                auth_suppressed = auth_suppressed or bool(redirect_state.get("auth_suppressed"))
                 if _is_transient_transport_error(exc) and attempt < retries:
                     delay = _compute_retry_delay(attempt, retry_backoff)
                     if delay > 0.0:
@@ -1036,6 +1191,7 @@ def _fetch_http_sync_with_meta(
         new_netloc = redirect_cache.get(parsed.netloc)
         if new_netloc:
             current_url = urllib.parse.urlunsplit(("https", new_netloc, parsed.path, parsed.query, ""))
+    _validate_http_url(current_url)
     timeout = _effective_timeout(connect_timeout, read_timeout)
     headers: dict[str, str] = {}
     if byte_range is not None:
@@ -1397,6 +1553,7 @@ async def _fetch_session_async_with_meta(
         new_netloc = redirect_cache.get(parsed.netloc)
         if new_netloc:
             current_url = urllib.parse.urlunsplit(("https", new_netloc, parsed.path, parsed.query, ""))
+    _validate_http_url(current_url)
     headers = {"Range": f"bytes={byte_range[0]}-{byte_range[1]}"} if byte_range is not None else {}
     retries = max(0, int(max_retries))
     s3_redirected = False
