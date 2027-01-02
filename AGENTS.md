@@ -103,7 +103,7 @@ adj = gribx.adjust_io_wavefront(
 
 ## 3. Code Reuse, Deduplication & Zero-Bloat Guardrails
 
-All PRs must pass `PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py --hygiene` (which runs Ruff on `src tests tools .github/scripts`, Mypy 3.10/3.12 on `src/gribx tools`, `actionlint`, and `tools/check_ci_guardrails.py --cpd --cpd-threshold 0.3`) with zero guardrail violations:
+All PRs must pass `PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py --hygiene` (which runs Ruff on `src tests tools .github/scripts`, Mypy 3.10/3.12 on `src/gribx tools`, `actionlint`, `tools/check_contrast.py`, and `tools/check_ci_guardrails.py --cpd --cpd-threshold 0.3`) with zero guardrail violations:
 
 - **Shared bit-packing & encode primitives (`rust/gribx-core/src/encode/common.rs`)**: Reuse `write_bits_acc`, `write_bits_u32_acc`, `align_bits_acc`, `scan_slice`, `scan_values`, `compute_scale_params`, and `quantize_nonneg*` instead of duplicating bit-accumulators or min/max/NaN scanners.
 - **Shared decode sinks & wavefronts (`rust/gribx-core/src/decode/`)**: Reuse `CcsdsSampleSink` / `ComplexI64Sink` sample sinks and the unified `run_decode_wavefronts` driver in `decode/mod.rs` across both slice-backed (`decode_batch_*_managed`) and `GribFile`-backed (`decode_batch_*_file`) paths.
@@ -154,11 +154,11 @@ pre-commit run --all-files
 Run static checks locally with bytecode disabled and no on-disk caches; run heavy Rust/wheel/pytest suites in a clean temporary workspace or RAM disk (on macOS use `tools/with_ramdisk.sh`, then `--clean` / `--eject`):
 
 ```bash
-# 1. Diff-aware local verification (auto-selects Python/Rust checks from git diff; skip local pytest on macOS)
+# 1. Diff-aware local verification (auto-selects Python/Rust/tools/check_contrast.py checks from git diff; skip local pytest on macOS)
 PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py --no-pytest --ramdisk
 
 # 2. Full CI-parity hygiene gate (Ruff check & format --check on src tests tools .github/scripts,
-#    Mypy 3.10 & 3.12 on src/gribx tools, actionlint, guardrails & CPD <= 0.3%)
+#    Mypy 3.10 & 3.12 on src/gribx tools, actionlint, tools/check_contrast.py, guardrails & CPD <= 0.3%)
 PYTHONDONTWRITEBYTECODE=1 python3 -B tools/fast_verify.py --hygiene
 ruff format --check --no-cache src tests tools .github/scripts
 ruff format --no-cache src tests tools .github/scripts  # auto-format Python files
