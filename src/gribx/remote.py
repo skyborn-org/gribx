@@ -940,6 +940,48 @@ class _ThreadSafeHttpKeepAlivePool:
             client.close()
 
 
+_MapResT = TypeVar("_MapResT")
+
+
+def _read_observed_total(state_lock: threading.Lock, observed_total: list[int | None]) -> int | None:
+    with state_lock:
+        return observed_total[0]
+
+
+def _map_bounded_sync(
+    items: Sequence[Any],
+    fn: Callable[[Any], _MapResT],
+    max_workers: int,
+    *,
+    executor: concurrent.futures.ThreadPoolExecutor | None = None,
+) -> list[_MapResT]:
+    """Evaluate ``fn`` over ``items`` in bounded parallel batches while preserving order."""
+    if not items:
+        return []
+    w_size = max(1, int(max_workers))
+    if w_size <= 1 or len(items) <= 1:
+        return [fn(item) for item in items]
+
+    def _run_batch(pool: concurrent.futures.ThreadPoolExecutor) -> list[_MapResT]:
+        results: list[_MapResT] = []
+        for start in range(0, len(items), w_size):
+            chunk = items[start : start + w_size]
+            futures = [pool.submit(fn, item) for item in chunk]
+            try:
+                for fut in futures:
+                    results.append(fut.result())
+            except BaseException:
+                for fut in futures:
+                    fut.cancel()
+                raise
+        return results
+
+    if executor is not None:
+        return _run_batch(executor)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(w_size, len(items))) as pool:
+        return _run_batch(pool)
+
+
 def _fetch_coalesced_sync(
     coalesced: Sequence[Mapping[str, Any]],
     fetch_range: Callable[[tuple[int, int]], bytes],
@@ -948,32 +990,12 @@ def _fetch_coalesced_sync(
     executor: concurrent.futures.ThreadPoolExecutor | None = None,
 ) -> list[bytes]:
     """Fetch coalesced byte ranges in bounded parallel windows while preserving input order."""
-    if not coalesced:
-        return []
-    w_size = max(1, int(window))
-    if w_size <= 1 or len(coalesced) <= 1:
-        return [fetch_range((int(cr["start"]), int(cr["end_inclusive"]))) for cr in coalesced]
-
-    def _run_windows(pool: concurrent.futures.ThreadPoolExecutor) -> list[bytes]:
-        buffers: list[bytes] = []
-        for w_start in range(0, len(coalesced), w_size):
-            window_items = coalesced[w_start : w_start + w_size]
-            futures = [
-                pool.submit(fetch_range, (int(cr["start"]), int(cr["end_inclusive"]))) for cr in window_items
-            ]
-            try:
-                for fut in futures:
-                    buffers.append(fut.result())
-            except BaseException:
-                for fut in futures:
-                    fut.cancel()
-                raise
-        return buffers
-
-    if executor is not None:
-        return _run_windows(executor)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(w_size, len(coalesced))) as pool:
-        return _run_windows(pool)
+    return _map_bounded_sync(
+        coalesced,
+        lambda cr: fetch_range((int(cr["start"]), int(cr["end_inclusive"]))),
+        window,
+        executor=executor,
+    )
 
 
 def _maybe_apply_s3_redirect(
@@ -3509,9 +3531,6 @@ def _validate_probe_args(
     return stride_bytes, p_bytes, m_msgs
 
 
-_ProbeResT = TypeVar("_ProbeResT")
-
-
 def _probe_remote_index_sync_impl(
     url: str,
     *,
@@ -3532,27 +3551,16 @@ def _probe_remote_index_sync_impl(
     owned_executor: concurrent.futures.ThreadPoolExecutor | None = None
     probed_by_slot: dict[int, dict[str, Any]] = {}
 
-    def run_batch(fn: Callable[[int], _ProbeResT], items: Sequence[int]) -> list[_ProbeResT]:
+    def run_batch(fn: Callable[[int], _MapResT], items: Sequence[int]) -> list[_MapResT]:
         nonlocal owned_executor
-        if not items:
-            return []
-        if eff_workers <= 1 or len(items) <= 1:
+        if not items or eff_workers <= 1 or len(items) <= 1:
             return [fn(item) for item in items]
         pool = executor
         if pool is None:
             if owned_executor is None:
                 owned_executor = concurrent.futures.ThreadPoolExecutor(max_workers=eff_workers)
             pool = owned_executor
-        futures = [pool.submit(fn, item) for item in items]
-        results: list[_ProbeResT] = []
-        try:
-            for fut in futures:
-                results.append(fut.result())
-        except BaseException:
-            for fut in futures:
-                fut.cancel()
-            raise
-        return results
+        return _map_bounded_sync(items, fn, eff_workers, executor=pool)
 
     def fetch_window(off: int, length: int) -> bytes:
         tot = get_total_bytes()
@@ -4221,11 +4229,12 @@ def _resolve_remote_entries_sync(
     fetch_obj_range: Callable[[tuple[int, int]], bytes],
     observed_total: list[int | None],
     max_concurrency: int = 1,
-    executor: concurrent.futures.ThreadPoolExecutor | None = None,
+    get_total_bytes: Callable[[], int | None] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
     idx_text_eff: str | None = None
     index_source: str
     raw_entries: list[dict[str, Any]]
+    read_total = get_total_bytes if get_total_bytes is not None else (lambda: observed_total[0])
 
     if entries is not None:
         index_source = "entries"
@@ -4246,11 +4255,10 @@ def _resolve_remote_entries_sync(
             probe_bytes=probe_bytes,
             max_probe_messages=max_probe_messages,
             fetch_obj_range=fetch_obj_range,
-            get_total_bytes=lambda: observed_total[0],
+            get_total_bytes=read_total,
             prefer_local=prefer_local,
             defs_list=defs_list,
             max_concurrency=max_concurrency,
-            executor=executor,
         )
     else:
         last_err: Exception | None = None
@@ -4273,11 +4281,10 @@ def _resolve_remote_entries_sync(
                 probe_bytes=probe_bytes,
                 max_probe_messages=max_probe_messages,
                 fetch_obj_range=fetch_obj_range,
-                get_total_bytes=lambda: observed_total[0],
+                get_total_bytes=read_total,
                 prefer_local=prefer_local,
                 defs_list=defs_list,
                 max_concurrency=max_concurrency,
-                executor=executor,
             )
         else:
             assert last_err is not None
@@ -4539,7 +4546,11 @@ def open_remote(
     )
 
     http_client = (
-        _ThreadSafeHttpKeepAlivePool(_effective_timeout(connect_timeout, read_timeout), allow_env_proxy)
+        _ThreadSafeHttpKeepAlivePool(
+            _effective_timeout(connect_timeout, read_timeout),
+            allow_env_proxy,
+            max_size=eff_max_concurrency,
+        )
         if fetcher is None
         else None
     )
@@ -4600,6 +4611,7 @@ def open_remote(
             fetch_obj_range=lambda rng: fetch(url, rng),
             observed_total=observed_total,
             max_concurrency=eff_max_concurrency,
+            get_total_bytes=lambda: _read_observed_total(state_lock, observed_total),
         )
         is_sliced = lat_slice is not None or lon_slice is not None
         matched = [dict(e) for e in _deduplicate_matched_spans(matched_raw, include_sub_index=is_sliced)]
@@ -5192,7 +5204,11 @@ def download_remote_grib(
         raise FileExistsError(f"output path already exists: {out_path!r}")
 
     http_client = (
-        _ThreadSafeHttpKeepAlivePool(_effective_timeout(connect_timeout, read_timeout), allow_env_proxy)
+        _ThreadSafeHttpKeepAlivePool(
+            _effective_timeout(connect_timeout, read_timeout),
+            allow_env_proxy,
+            max_size=eff_max_concurrency,
+        )
         if fetcher is None
         else None
     )
@@ -5248,6 +5264,7 @@ def download_remote_grib(
             fetch_obj_range=lambda rng: fetch(url, rng),
             observed_total=observed_total,
             max_concurrency=eff_max_concurrency,
+            get_total_bytes=lambda: _read_observed_total(state_lock, observed_total),
         )
 
         unique_entries = _deduplicate_matched_spans(matched)

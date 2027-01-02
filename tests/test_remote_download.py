@@ -2893,7 +2893,7 @@ def test_sync_fixed_stride_probe_concurrent_speedup(tmp_path: Path) -> None:
         assert dl_par_in_flight >= 4
         assert dt_dl_seq / max(dt_dl_par, 1e-6) >= 3.0
 
-        # 4. Large regular discovery (Phases 1, 3, and 4 via ensure_slots) runs concurrently
+        # 4. Large regular discovery (anchor, template, and verification stages via ensure_slots) runs concurrently
         large_url = f"{base}/large.grib2"
         _reset_stats()
         inferred_seq = gribx.probe_remote_index(
