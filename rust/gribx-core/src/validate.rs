@@ -1616,7 +1616,7 @@ fn run_strict_decode(
     grid: &crate::grid::GridInfo,
     buf: &mut Vec<f32>,
 ) -> Result<(), String> {
-    let n_pts = grid.number_of_points;
+    let n_pts = crate::decode::decoded_value_count(data, sub, grid);
     if buf.len() < n_pts {
         let extra = n_pts.saturating_sub(buf.len());
         buf.try_reserve_exact(extra).map_err(|_| {
@@ -2189,5 +2189,14 @@ mod tests {
         }
 
         crate::test_support::remove_dir_recursive(&dir);
+    }
+
+    #[test]
+    fn validate_strict_accepts_grib1_matrix_message() {
+        let raw_vals: Vec<u8> = (1u8..=16u8).collect();
+        let msg = crate::test_support::build_grib1_matrix_message(&raw_vals, 2, 2);
+        let rep = validate_grib_bytes(&msg, "<matrix>", true);
+        assert!(rep.valid, "unexpected validation issues: {:?}", rep.issues);
+        assert_eq!(rep.message_count, 1);
     }
 }

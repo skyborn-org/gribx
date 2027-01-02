@@ -204,4 +204,61 @@ pub(crate) mod test_support {
         }
         Some(output.stdout)
     }
+
+    pub(crate) fn build_grib1_matrix_message(vals: &[u8], nr: u16, nc: u16) -> Vec<u8> {
+        let spec = crate::encode::Grib1EncodeSpec {
+            grid: crate::encode::GridSpec::RegularLl {
+                ni: 2,
+                nj: 2,
+                lat_first: 1.0,
+                lat_last: 0.0,
+                lon_first: 0.0,
+                lon_last: 1.0,
+                di: Some(1.0),
+                dj: Some(1.0),
+                i_scans_negatively: false,
+                j_scans_positively: false,
+                j_points_are_consecutive: false,
+                alternative_row_scanning: false,
+                uv_relative_to_grid: false,
+            },
+            indicator_of_parameter: 11,
+            indicator_of_type_of_level: 100,
+            level: 500,
+            year: 2024,
+            month: 6,
+            day: 1,
+            hour: 0,
+            minute: 0,
+            ..Default::default()
+        };
+        let base = [0.0_f64, 1.0, 2.0, 3.0];
+        let base_msg = crate::encode::encode_grib1_message(
+            crate::encode::InputValues::F64(&base),
+            &spec,
+            8,
+            0,
+        )
+        .expect("encode base grib1");
+        let subs = crate::header::scan_bytes(&base_msg);
+        let sec4_off = subs[0].sections[4].expect("sec4").offset;
+
+        let sec4_len = 24 + vals.len();
+        let mut out = Vec::with_capacity(sec4_off + sec4_len + 4);
+        out.extend_from_slice(&base_msg[..sec4_off]);
+        let sec4_start = out.len();
+        out.resize(sec4_start + sec4_len, 0);
+        let sec4 = &mut out[sec4_start..];
+        let len_be = (sec4_len as u32).to_be_bytes();
+        sec4[0..3].copy_from_slice(&len_be[1..4]);
+        sec4[3] = 0x10;
+        sec4[10] = 8;
+        sec4[14..16].copy_from_slice(&nr.to_be_bytes());
+        sec4[16..18].copy_from_slice(&nc.to_be_bytes());
+        sec4[24..].copy_from_slice(vals);
+        out.extend_from_slice(b"7777");
+        let total_be = (out.len() as u32).to_be_bytes();
+        out[4..7].copy_from_slice(&total_be[1..4]);
+        out
+    }
 }

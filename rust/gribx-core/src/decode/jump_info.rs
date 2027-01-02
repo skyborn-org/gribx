@@ -1840,7 +1840,17 @@ fn jump_decode_grib1_from_source<S: ByteRangeSource + ?Sized>(
     } else {
         GridInfo::default()
     };
-    let n_points = grid.number_of_points;
+    let sec4_avail = (msg_offset + msg_bytes)
+        .saturating_sub(4)
+        .saturating_sub(cursor);
+    let n_points = if (s4_hdr[3] & 0xf0) == 0x10 && sec4_avail >= 24 {
+        let mut sec4_prefix = [0u8; 18];
+        sec4_prefix[..14].copy_from_slice(&s4_hdr);
+        counter.read_exact_at(cursor + 14, &mut sec4_prefix[14..18])?;
+        crate::decode::grib1_matrix_value_count(&sec4_prefix, grid.number_of_points)
+    } else {
+        grid.number_of_points
+    };
     let total_req = validate_ranges(ranges, n_points, out.len())?;
     if total_req == 0 {
         return Ok(JumpStats {
@@ -2087,7 +2097,17 @@ fn jump_decode_grib2_from_source<S: ByteRangeSource + ?Sized>(
 
     let n_points_hint = u32_be(&sec3_bytes[6..10]) as usize;
     let grid = parse_grib2_grid(&sec3_bytes, n_points_hint);
-    let n_points = grid.number_of_points;
+    let sec4_avail = (msg_offset + msg_bytes)
+        .saturating_sub(4)
+        .saturating_sub(cursor);
+    let n_points = if (s4_hdr[3] & 0xf0) == 0x10 && sec4_avail >= 24 {
+        let mut sec4_prefix = [0u8; 18];
+        sec4_prefix[..14].copy_from_slice(&s4_hdr);
+        counter.read_exact_at(cursor + 14, &mut sec4_prefix[14..18])?;
+        crate::decode::grib1_matrix_value_count(&sec4_prefix, grid.number_of_points)
+    } else {
+        grid.number_of_points
+    };
     let total_req = validate_ranges(ranges, n_points, out.len())?;
     if total_req == 0 {
         return Ok(JumpStats {
@@ -2408,12 +2428,12 @@ pub(crate) fn build_complex_jump_info_from_capture(
     dec_scale: f64,
     order_spd: u8,
     octets_extra: u8,
-    extras: [i64; 2],
+    extras: [u64; 2],
     bias: i64,
     hdr_bytes: usize,
     group_starts: Vec<usize>,
     group_bit_offsets: Vec<u64>,
-    group_refs: Vec<i64>,
+    group_refs: Vec<u64>,
     group_widths: Vec<u16>,
 ) -> JumpInfo {
     JumpInfo {
@@ -2440,12 +2460,12 @@ pub(crate) fn build_complex_jump_info_from_capture(
             dec_scale,
             order_spd,
             octets_extra,
-            extras: [extras[0] as u64, extras[1] as u64],
+            extras,
             bias,
             hdr_bytes,
             group_starts,
             group_bit_offsets,
-            group_refs: group_refs.into_iter().map(|v| v as u64).collect(),
+            group_refs,
             group_widths,
         },
     }
@@ -2743,5 +2763,25 @@ mod tests {
             }
             _ => panic!("expected Complex JumpInfo"),
         }
+    }
+
+    #[test]
+    fn grib1_matrix_jump_decode_from_source_reads_full_matrix_range() {
+        let raw_vals: Vec<u8> = (1u8..=16u8).collect();
+        let msg = crate::test_support::build_grib1_matrix_message(&raw_vals, 2, 2);
+        let mut out = vec![0.0_f64; 4];
+        let mut os = OutputSlice::F64(&mut out);
+        let stats = jump_decode_from_source(
+            &msg.as_slice(),
+            0,
+            0,
+            DecodeOptions::default(),
+            None,
+            &[RangeSpec { start: 4, len: 4 }],
+            &mut os,
+        )
+        .unwrap();
+        assert_eq!(out, vec![5.0, 6.0, 7.0, 8.0]);
+        assert!(stats.bytes_read > 0);
     }
 }
