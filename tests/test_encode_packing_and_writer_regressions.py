@@ -290,7 +290,7 @@ def test_encode_writable_concurrent_mutation_and_readonly_pin_safety(
         w._rs.write_batch([(ro_arr, meta, "ieee", None, None, precision, None, None, None)])
         w._rs.write_batch_contiguous(ro_2d, [meta, meta], packing="ieee", precision=precision)
     ro_idx = gribx.GribIndex.open(str(ro_writer_path))
-    assert ro_idx.count == 4
+    assert len(ro_idx) == 4
     for msg_i in range(4):
         ro_vals = ro_idx.decode_one(msg_i, dtype="float64").reshape(shape)
         np.testing.assert_allclose(ro_vals, ro_arr, rtol=0.0, atol=0.0)
@@ -354,7 +354,7 @@ def test_encode_writable_concurrent_mutation_and_readonly_pin_safety(
         t_mut.join()
 
     mut_idx = gribx.GribIndex.open(str(mut_path))
-    assert mut_idx.count == 25
+    assert len(mut_idx) == 25
     for msg_i in range(25):
         mut_vals = mut_idx.decode_one(msg_i, dtype="float64")
         assert np.all(mut_vals == mut_vals[0])
