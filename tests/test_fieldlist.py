@@ -1369,6 +1369,219 @@ def test_fieldlist_to_pandas_full_grid_point_and_missing_pandas(
         sub.to_pandas()
 
 
+def test_nearest_point_index_skips_nonfinite_and_rejects_invalid_inputs() -> None:
+    from gribx._pandas_export import _nearest_point_index
+
+    # Leading NaN/Inf coordinates (e.g. off-disk geostationary SpaceView pixels)
+    lats = np.array([np.nan, np.inf, 0.0, 10.0])
+    lons = np.array([np.nan, 0.0, 0.0, 10.0])
+    assert _nearest_point_index(lats, lons, latitude=0.1, longitude=0.1) == 2
+
+    # Partial non-finite coordinate pair (finite lat, NaN lon) must also be skipped
+    assert (
+        _nearest_point_index(
+            np.array([0.0, 5.0]),
+            np.array([np.nan, 5.0]),
+            latitude=0.0,
+            longitude=0.0,
+        )
+        == 1
+    )
+
+    # All non-finite grid raises ValueError
+    with pytest.raises(ValueError, match="zero finite"):
+        _nearest_point_index(np.array([np.nan, np.inf]), np.array([np.nan, 0.0]), 0.0, 0.0)
+
+    # Empty grid raises ValueError
+    with pytest.raises(ValueError, match="zero points"):
+        _nearest_point_index(np.array([]), np.array([]), 0.0, 0.0)
+
+    # Mismatched coordinate array sizes raise ValueError
+    with pytest.raises(ValueError, match="same size"):
+        _nearest_point_index(np.array([0.0, 1.0]), np.array([0.0]), 0.0, 0.0)
+
+    # Non-finite target coordinates raise ValueError
+    valid = np.array([0.0, 10.0])
+    for bad_lat, bad_lon in [(np.nan, 0.0), (0.0, np.nan), (np.inf, 0.0), (0.0, -np.inf)]:
+        with pytest.raises(ValueError, match="finite"):
+            _nearest_point_index(valid, valid, latitude=bad_lat, longitude=bad_lon)
+
+
+def test_fieldlist_to_pandas_point_partial_decode_and_error_propagation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pd = pytest.importorskip("pandas")
+    import gribx
+
+    items = _encode_heterogeneous_messages()
+    grib_path = tmp_path / "to_pandas_errors.grib"
+    grib_path.write_bytes(b"".join(raw for _, _, raw in items))
+    fl = gribx.open_fieldlist(grib_path)
+    sub = fl.sel(edition=2, shortName="t", step=0.0).order_by("level")
+    lats, lons = sub.latlons()
+    expected_vals = sub.to_numpy(dtype="float64")[:, 1, 6]
+
+    # Point export must use partial Rust nearest_point + extract_points (no full-grid to_numpy)
+    orig_to_numpy = gribx.FieldList.to_numpy
+
+    def forbid_full_decode(self: Any, *args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("point export must not call FieldList.to_numpy")
+
+    monkeypatch.setattr(gribx.FieldList, "to_numpy", forbid_full_decode)
+    df_pt = sub.to_pandas(latitude=float(lats[1, 6]), longitude=float(lons[1, 6]), dtype="float32")
+    assert df_pt["value"].dtype == np.dtype("float32")
+    np.testing.assert_allclose(df_pt["lat"].to_numpy(), float(lats[1, 6]))
+    np.testing.assert_allclose(df_pt["lon"].to_numpy(), float(lons[1, 6]))
+    np.testing.assert_allclose(df_pt["value"].to_numpy(), expected_vals.astype("float32"))
+    monkeypatch.setattr(gribx.FieldList, "to_numpy", orig_to_numpy)
+
+    # Heterogeneous multi-grid point export (interleaved 8x5 and 6x4 grids)
+    # preserves exact field order and values without full-grid decode
+    grid_alt = _make_grid(6, 4, lat0=30.0, lon0=5.0)
+    vals_a0 = _make_values(5, 8, 250.0)
+    vals_b0 = _make_values(4, 6, 300.0)
+    vals_a1 = _make_values(5, 8, 260.0)
+    meta_a = {
+        **_make_grid(8, 5),
+        "shortName": "t",
+        "typeOfLevel": "isobaricInhPa",
+        "level": 850,
+        "dataDate": 20240702,
+        "dataTime": 1200,
+        "startStep": 0,
+        "endStep": 0,
+    }
+    meta_b = {**meta_a, **grid_alt, "level": 500}
+    meta_a1 = {**meta_a, "level": 200}
+    het_path = tmp_path / "to_pandas_het_grids.grib2"
+    het_path.write_bytes(
+        b"".join(
+            [
+                gribx.encode_grib2_message(vals_a0.ravel(), meta_a, packing="simple", bits_per_value=16),
+                gribx.encode_grib2_message(vals_b0.ravel(), meta_b, packing="simple", bits_per_value=16),
+                gribx.encode_grib2_message(vals_a1.ravel(), meta_a1, packing="simple", bits_per_value=16),
+            ]
+        )
+    )
+    het = gribx.open_fieldlist(het_path)
+    q_lat = float(lats[1, 6])
+    q_lon = float(lons[1, 6])
+    monkeypatch.setattr(gribx.FieldList, "to_numpy", forbid_full_decode)
+    df_het = het.to_pandas(latitude=q_lat, longitude=q_lon, columns="level")
+    monkeypatch.setattr(gribx.FieldList, "to_numpy", orig_to_numpy)
+    assert isinstance(df_het, pd.DataFrame)
+    assert list(df_het["level"]) == [850, 500, 200]
+    exp_lats = []
+    exp_lons = []
+    exp_vals = []
+    for fld in het:
+        f_lat, f_lon = fld.latlons()
+        f_val = fld.to_numpy(dtype="float64", flatten=True)
+        p_idx, p_lat, p_lon = fld.grib_index.nearest_point(fld.index, q_lat, q_lon)
+        assert f_lat.size in (40, 24) and f_lon.size == f_lat.size
+        exp_lats.append(p_lat)
+        exp_lons.append(p_lon)
+        exp_vals.append(f_val[p_idx])
+    np.testing.assert_allclose(df_het["lat"].to_numpy(), exp_lats)
+    np.testing.assert_allclose(df_het["lon"].to_numpy(), exp_lons)
+    np.testing.assert_allclose(df_het["value"].to_numpy(), exp_vals)
+
+    # Heterogeneous full-grid export still falls back per field cleanly
+    df_het_full = het.to_pandas(columns="level")
+    assert len(df_het_full) == 40 + 24 + 40
+    assert list(df_het_full["level"].unique()) == [850, 500, 200]
+
+    # Non-finite target coordinates raise ValueError on both uniform and empty FieldLists
+    for bad_lat, bad_lon in [(float("nan"), 0.0), (0.0, float("inf")), (float("-inf"), 0.0)]:
+        with pytest.raises(ValueError, match="finite"):
+            sub.to_pandas(latitude=bad_lat, longitude=bad_lon)
+        with pytest.raises(ValueError, match="finite"):
+            gribx.FieldList().to_pandas(latitude=bad_lat, longitude=bad_lon)
+
+    # Invalid dtype propagates immediately without per-field fallback retries
+    field_calls = 0
+    orig_field_to_numpy = gribx.Field.to_numpy
+
+    def counting_field_to_numpy(self: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal field_calls
+        field_calls += 1
+        return orig_field_to_numpy(self, *args, **kwargs)
+
+    monkeypatch.setattr(gribx.Field, "to_numpy", counting_field_to_numpy)
+    with pytest.raises((TypeError, ValueError)):
+        sub.to_pandas(dtype="not_a_dtype")
+    with pytest.raises((TypeError, ValueError)):
+        sub.to_pandas(latitude=float(lats[1, 6]), longitude=float(lons[1, 6]), dtype="not_a_dtype")
+    with pytest.raises((TypeError, ValueError)):
+        gribx.FieldList().to_pandas(dtype="not_a_dtype")
+    assert field_calls == 0
+
+    # Non-heterogeneous ValueError from latlons() must not trigger per-field fallback retries
+    field_latlon_calls = 0
+
+    def non_het_latlons(self: Any, *args: Any, **kwargs: Any) -> Any:
+        raise ValueError("gridType='sh' does not provide latitude/longitude coordinates")
+
+    def counting_field_latlons(self: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal field_latlon_calls
+        field_latlon_calls += 1
+        raise AssertionError("must not retry per-field on non-heterogeneous ValueError")
+
+    monkeypatch.setattr(gribx.FieldList, "latlons", non_het_latlons)
+    monkeypatch.setattr(gribx.Field, "latlons", counting_field_latlons)
+    with pytest.raises(ValueError, match="does not provide latitude/longitude"):
+        sub.to_pandas()
+    assert field_latlon_calls == 0
+
+
+def test_fieldlist_to_pandas_space_view_skips_off_disk_nan(tmp_path: Path) -> None:
+    pytest.importorskip("pandas")
+    eccodes = pytest.importorskip("eccodes")
+    import gribx
+
+    def _encode_space_view(xp: float, yp: float, base: float) -> bytes:
+        gid = eccodes.codes_grib_new_from_samples("GRIB2")
+        try:
+            eccodes.codes_set(gid, "gridType", "space_view")
+            eccodes.codes_set(gid, "Nx", 5)
+            eccodes.codes_set(gid, "Ny", 5)
+            eccodes.codes_set(gid, "latitudeOfSubSatellitePointInDegrees", 0.0)
+            eccodes.codes_set(gid, "longitudeOfSubSatellitePointInDegrees", 9.5)
+            eccodes.codes_set(gid, "dx", 3)
+            eccodes.codes_set(gid, "dy", 3)
+            eccodes.codes_set(gid, "XpInGridLengths", xp)
+            eccodes.codes_set(gid, "YpInGridLengths", yp)
+            eccodes.codes_set(gid, "NrInRadiusOfEarth", 6.6107)
+            eccodes.codes_set_values(gid, base + np.arange(25, dtype=np.float64))
+            return eccodes.codes_get_message(gid)
+        finally:
+            eccodes.codes_release(gid)
+
+    raw_sv = _encode_space_view(2.0, 2.0, 100.0) + _encode_space_view(2.0, 2.0, 200.0)
+    sv_path = tmp_path / "space_view.grib2"
+    sv_path.write_bytes(raw_sv)
+    fl_sv = gribx.open_fieldlist(sv_path)
+    lats, lons = fl_sv[0].latlons()
+    # Off-disk corner pixels must be NaN so naive np.argmin would fail
+    assert not np.isfinite(lats.ravel()[0]) and not np.isfinite(lons.ravel()[0])
+
+    df_sv = fl_sv.to_pandas(latitude=0.0, longitude=9.5)
+    assert len(df_sv) == 2
+    assert np.all(np.isfinite(df_sv["lat"].to_numpy()))
+    assert np.all(np.isfinite(df_sv["lon"].to_numpy()))
+    assert np.all(np.isfinite(df_sv["value"].to_numpy()))
+    expected_sv = fl_sv.to_numpy(dtype="float64")[:, 2, 2]
+    np.testing.assert_allclose(df_sv["value"].to_numpy(), expected_sv)
+
+    # All-off-disk SpaceView crop must raise ValueError instead of returning NaN
+    off_path = tmp_path / "space_view_off_disk.grib2"
+    off_path.write_bytes(_encode_space_view(100.0, 100.0, 0.0))
+    fl_off = gribx.open_fieldlist(off_path)
+    with pytest.raises(ValueError, match="finite"):
+        fl_off.to_pandas(latitude=0.0, longitude=9.5)
+
+
 def test_fieldlist_extended_metadata_ops_stay_lazy_no_heavy_imports(tmp_path: Path) -> None:
     items = _encode_heterogeneous_messages()
     grib_path = tmp_path / "lazy_ext.grib"
