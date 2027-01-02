@@ -1006,3 +1006,173 @@ def test_mfdataset_remote_inline_fallbacks_and_deterministic_errors(
             ds_rem.close()
     finally:
         srv.close()
+
+
+def test_open_mfdataset_falls_back_on_nonconcat_coord_mismatches(tmp_path: Path) -> None:
+    ni, nj = 4, 3
+
+    def _grid_with_lat_dir(*, lat_first: float, lat_last: float, j_pos: int) -> dict[str, Any]:
+        return {
+            "gridType": "regular_ll",
+            "Ni": ni,
+            "Nj": nj,
+            "latitudeOfFirstGridPointInDegrees": lat_first,
+            "latitudeOfLastGridPointInDegrees": lat_last,
+            "longitudeOfFirstGridPointInDegrees": 0.0,
+            "longitudeOfLastGridPointInDegrees": 270.0,
+            "iDirectionIncrementInDegrees": 90.0,
+            "jDirectionIncrementInDegrees": 90.0,
+            "iScansNegatively": 0,
+            "jScansPositively": j_pos,
+            "jPointsAreConsecutive": 0,
+            "alternativeRowScanning": 0,
+        }
+
+    # 1. Flipped latitudes ([90, 0, -90] vs [-90, 0, 90]) under combine="by_coords"
+    grid_ns = _grid_with_lat_dir(lat_first=90.0, lat_last=-90.0, j_pos=0)
+    grid_sn = _grid_with_lat_dir(lat_first=-90.0, lat_last=90.0, j_pos=1)
+    vals_ns = np.array(
+        [
+            [10.0, 10.0, 10.0, 10.0],
+            [20.0, 20.0, 20.0, 20.0],
+            [30.0, 30.0, 30.0, 30.0],
+        ],
+        dtype=np.float64,
+    )
+    vals_sn = np.array(
+        [
+            [35.0, 35.0, 35.0, 35.0],
+            [25.0, 25.0, 25.0, 25.0],
+            [15.0, 15.0, 15.0, 15.0],
+        ],
+        dtype=np.float64,
+    )
+    p_ns = tmp_path / "lat_ns.grib2"
+    p_sn = tmp_path / "lat_sn.grib2"
+    p_ns.write_bytes(
+        gribx.encode_grib2_message(
+            vals_ns.ravel(),
+            {
+                **grid_ns,
+                "shortName": "t",
+                "typeOfLevel": "surface",
+                "level": 0,
+                "dataDate": 20240601,
+                "dataTime": 0,
+                "step": 0,
+            },
+            packing="simple",
+            bits_per_value=16,
+        )
+    )
+    p_sn.write_bytes(
+        gribx.encode_grib2_message(
+            vals_sn.ravel(),
+            {
+                **grid_sn,
+                "shortName": "t",
+                "typeOfLevel": "surface",
+                "level": 0,
+                "dataDate": 20240601,
+                "dataTime": 600,
+                "step": 0,
+            },
+            packing="simple",
+            bits_per_value=16,
+        )
+    )
+
+    with (
+        gribx.open_dataset(p_ns, backend_kwargs={"squeeze": False}) as d_ns,
+        gribx.open_dataset(p_sn, backend_kwargs={"squeeze": False}) as d_sn,
+    ):
+        assert mf_mod._find_lazy_concat_dim([d_ns, d_sn], "by_coords", None) is None
+        ref_lat = xr.combine_by_coords([d_ns, d_sn], combine_attrs="override", join="outer")
+
+    with gribx.open_mfdataset([p_ns, p_sn], combine="by_coords") as mf_lat:
+        np.testing.assert_array_equal(mf_lat["latitude"].values, ref_lat["latitude"].values)
+        np.testing.assert_array_equal(mf_lat["t"].values, ref_lat["t"].values, equal_nan=True)
+        assert mf_lat["t"].sel(latitude=90.0).isel(longitude=0).values.tolist() == [10.0, 15.0]
+        assert mf_lat["t"].sel(latitude=-90.0).isel(longitude=0).values.tolist() == [30.0, 35.0]
+
+    # 2. Swapped vertical levels ([500, 850] vs [850, 500]) under combine="concat" and "nested"
+    def _write_levels(path: Path, data_time: int, level_vals: list[tuple[int, float]]) -> None:
+        chunks = [
+            gribx.encode_grib2_message(
+                np.full(nj * ni, fill_v, dtype=np.float64),
+                {
+                    **grid_ns,
+                    "shortName": "t",
+                    "typeOfLevel": "isobaricInhPa",
+                    "level": lvl,
+                    "dataDate": 20240601,
+                    "dataTime": data_time,
+                    "step": 0,
+                },
+                packing="simple",
+                bits_per_value=16,
+            )
+            for lvl, fill_v in level_vals
+        ]
+        path.write_bytes(b"".join(chunks))
+
+    p_lvl0 = tmp_path / "lvl_0.grib2"
+    p_lvl1 = tmp_path / "lvl_1.grib2"
+    p_disjoint = tmp_path / "lvl_disjoint.grib2"
+    _write_levels(p_lvl0, 0, [(500, 100.0), (850, 200.0)])
+    _write_levels(p_lvl1, 600, [(500, 110.0), (850, 210.0)])
+    _write_levels(p_disjoint, 600, [(200, 300.0), (1000, 400.0)])
+
+    def _flip_first_hour_levels(ds: xr.Dataset) -> xr.Dataset:
+        if int(ds["time"].dt.hour.item()) == 0:
+            return ds.sortby("isobaricInhPa")
+        return ds
+
+    with (
+        gribx.open_dataset(p_lvl0, backend_kwargs={"squeeze": False}) as d_l0,
+        gribx.open_dataset(p_lvl1, backend_kwargs={"squeeze": False}) as d_l1,
+    ):
+        d_l0_flipped = _flip_first_hour_levels(d_l0)
+        assert mf_mod._find_lazy_concat_dim([d_l0_flipped, d_l1], "concat", "time") is None
+        assert mf_mod._find_lazy_concat_dim([d_l0_flipped, d_l1], "nested", "time") is None
+        ref_swapped = xr.concat([d_l0_flipped, d_l1], dim="time", combine_attrs="override", join="outer")
+
+    for combine_mode in ("concat", "nested"):
+        with gribx.open_mfdataset(
+            [p_lvl0, p_lvl1],
+            combine=combine_mode,
+            concat_dim="time",
+            preprocess=_flip_first_hour_levels,
+        ) as mf_swapped:
+            np.testing.assert_array_equal(
+                mf_swapped["isobaricInhPa"].values, ref_swapped["isobaricInhPa"].values
+            )
+            np.testing.assert_array_equal(mf_swapped["t"].values, ref_swapped["t"].values, equal_nan=True)
+            assert mf_swapped["t"].sel(isobaricInhPa=500).isel(latitude=0, longitude=0).values.tolist() == [
+                100.0,
+                110.0,
+            ]
+            assert mf_swapped["t"].sel(isobaricInhPa=850).isel(latitude=0, longitude=0).values.tolist() == [
+                200.0,
+                210.0,
+            ]
+
+    # 3. Disjoint vertical levels ([500, 850] vs [200, 1000]) fall back cleanly to join="outer"
+    with (
+        gribx.open_dataset(p_lvl0, backend_kwargs={"squeeze": False}) as d_l0,
+        gribx.open_dataset(p_disjoint, backend_kwargs={"squeeze": False}) as d_dj,
+    ):
+        assert mf_mod._find_lazy_concat_dim([d_l0, d_dj], "concat", "time") is None
+        assert mf_mod._find_lazy_concat_dim([d_l0, d_dj], "nested", "time") is None
+        ref_disjoint = xr.concat([d_l0, d_dj], dim="time", combine_attrs="override", join="outer")
+
+    for combine_mode in ("concat", "nested"):
+        with gribx.open_mfdataset(
+            [p_lvl0, p_disjoint],
+            combine=combine_mode,
+            concat_dim="time",
+        ) as mf_disjoint:
+            np.testing.assert_array_equal(
+                mf_disjoint["isobaricInhPa"].values, ref_disjoint["isobaricInhPa"].values
+            )
+            np.testing.assert_array_equal(mf_disjoint["t"].values, ref_disjoint["t"].values, equal_nan=True)
