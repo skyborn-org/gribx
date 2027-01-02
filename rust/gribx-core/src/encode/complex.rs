@@ -444,7 +444,7 @@ pub fn append_complex_sections_5_6_7_with_jump_info(
         for g in &groups {
             let gl = g.len();
             let gw = g.width() as u16;
-            group_refs.push(g.min_val as i64);
+            group_refs.push(g.min_val as u64);
             group_widths.push(gw);
             group_bit_offsets.push(bpos);
             vpos += gl;
@@ -469,7 +469,7 @@ pub fn append_complex_sections_5_6_7_with_jump_info(
             codes_pow10(-(scale.dec_scale as i32) as i64),
             effective_order,
             octets_extra,
-            [extras[0] as i64, extras[1] as i64],
+            [extras[0] as u64, extras[1] as u64],
             bias as i64,
             hdr_bytes,
             group_starts,

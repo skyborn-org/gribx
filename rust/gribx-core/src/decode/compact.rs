@@ -1290,7 +1290,7 @@ pub fn decode_submessage_arrow(
     opts: DecodeOptions,
     dtype: CompactDtype,
 ) -> Result<ArrowDecodeResult, DecodeError> {
-    let n_points = grid.number_of_points;
+    let n_points = decoded_value_count(data, sub, grid);
     let bmp_opt = submessage_bitmap(data, sub)?;
     let special_missing = has_embedded_missing_or_secondary_bmp(data, sub).unwrap_or(false);
 
@@ -1307,7 +1307,7 @@ pub fn decode_submessage_arrow(
     }
 
     if let Some(bmp) = bmp_opt {
-        if !special_missing {
+        if !special_missing && n_points == grid.number_of_points {
             let (mut lsb_bmp, n_valid) = msb_bitmap_to_lsb(bmp.bytes, n_points)?;
             let mut values = CompactValues::with_len_zeroed(dtype, n_points);
             {
@@ -1931,7 +1931,7 @@ pub fn decode_grib_ranges_arrow(
     ranges: &[RangeSpec],
     dtype: CompactDtype,
 ) -> Result<ArrowDecodeResult, DecodeError> {
-    let n_points = grid.number_of_points;
+    let n_points = decoded_value_count(data, sub, grid);
     let total_req = validate_ranges(ranges, n_points, usize::MAX)?;
     if total_req == 0 {
         return Ok(ArrowDecodeResult {
@@ -2695,5 +2695,48 @@ mod tests {
         .unwrap();
         assert_eq!(capped_sub.len(), metas.len());
         assert_eq!(capped_rng.len(), metas.len());
+    }
+
+    #[test]
+    fn grib1_matrix_arrow_decode_and_range_slice() {
+        let raw_vals: Vec<u8> = (1u8..=16u8).collect();
+        let msg = crate::test_support::build_grib1_matrix_message(&raw_vals, 2, 2);
+        let gf = GribFile::from_bytes(msg);
+        let reg = gribx_registry::Registry::global();
+        let subs = gf.submessages();
+        let meta =
+            crate::header::extract_submessage_meta(gf.as_bytes(), &subs[0], reg, false, false);
+
+        let full = decode_submessage_arrow(
+            gf.as_bytes(),
+            &subs[0],
+            &meta.grid,
+            DecodeOptions::default(),
+            CompactDtype::F64,
+        )
+        .unwrap();
+        assert_eq!(full.n_total, 16);
+        assert_eq!(full.null_count, 0);
+        let CompactValues::F64(full_vals) = full.values else {
+            panic!("expected F64 CompactValues");
+        };
+        assert_eq!(full_vals, (1..=16).map(f64::from).collect::<Vec<f64>>());
+
+        let sliced = decode_grib_ranges_arrow(
+            gf.as_bytes(),
+            &subs[0],
+            &meta.grid,
+            None,
+            DecodeOptions::default(),
+            &[RangeSpec { start: 4, len: 4 }],
+            CompactDtype::F64,
+        )
+        .unwrap();
+        assert_eq!(sliced.n_total, 4);
+        assert_eq!(sliced.null_count, 0);
+        let CompactValues::F64(sliced_vals) = sliced.values else {
+            panic!("expected F64 CompactValues");
+        };
+        assert_eq!(sliced_vals, vec![5.0, 6.0, 7.0, 8.0]);
     }
 }

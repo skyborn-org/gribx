@@ -1479,7 +1479,9 @@ mod macos_probe {
             newp: *const c_void,
             newlen: usize,
         ) -> i32;
+        static mach_task_self_: u32;
         fn mach_host_self() -> u32;
+        fn mach_port_deallocate(task: u32, name: u32) -> i32;
         fn host_page_size(host: u32, out_page_size: *mut usize) -> i32;
         fn host_statistics64(
             host: u32,
@@ -1536,6 +1538,18 @@ mod macos_probe {
         }
     }
 
+    struct MachHostPortGuard(u32);
+
+    impl Drop for MachHostPortGuard {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                // SAFETY: `mach_task_self_` is the process task port global initialized by
+                // libSystem, and `self.0` is a send right acquired via `mach_host_self()`.
+                let _ = unsafe { mach_port_deallocate(mach_task_self_, self.0) };
+            }
+        }
+    }
+
     pub fn probe() -> SystemMemoryInfo {
         let hw_physical = sysctl_u32(b"hw.physicalcpu\0").map(|v| v as usize);
         let allocation_cpus = probe_allocation_parallelism().max(1);
@@ -1558,11 +1572,11 @@ mod macos_probe {
             return fallback_memory_info(logical_cpus, allocation_cpus);
         }
 
-        // SAFETY: `mach_host_self()` returns a send right for the host port and `page_size` is a valid stack pointer.
-        let host = unsafe { mach_host_self() };
+        // SAFETY: `mach_host_self()` returns a send right for the host port, released on drop.
+        let host = MachHostPortGuard(unsafe { mach_host_self() });
         let mut page_size: usize = 0;
-        // SAFETY: `host` is a valid host port and `page_size` is initialized writable memory.
-        let page_ok = unsafe { host_page_size(host, &mut page_size) == 0 };
+        // SAFETY: `host.0` is a valid host port and `page_size` is initialized writable memory.
+        let page_ok = unsafe { host_page_size(host.0, &mut page_size) == 0 };
         if !page_ok || page_size == 0 {
             page_size = 4096;
         }
@@ -1573,7 +1587,7 @@ mod macos_probe {
         // SAFETY: `vm_stat` is a valid repr(C) buffer and `vm_count` matches its size in i32 units.
         let vm_ok = unsafe {
             host_statistics64(
-                host,
+                host.0,
                 HOST_VM_INFO64,
                 (&mut vm_stat as *mut VmStatistics64Rev1).cast::<i32>(),
                 &mut vm_count,
@@ -1624,6 +1638,55 @@ mod macos_probe {
             numa_nodes: 1,
             compressed_bytes: Some(compressed_bytes),
             probe_source: "macos_mach_vm".to_string(),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        extern "C" {
+            fn mach_port_get_refs(task: u32, name: u32, right: u32, refs: *mut u32) -> i32;
+        }
+
+        #[test]
+        fn macos_probe_releases_mach_host_port_send_rights() {
+            const MACH_PORT_RIGHT_SEND: u32 = 0;
+
+            // Hold one reference so the host port name stays valid across checks.
+            // SAFETY: `mach_host_self()` returns an owned send right released by `MachHostPortGuard`.
+            let anchor = MachHostPortGuard(unsafe { mach_host_self() });
+            assert_ne!(anchor.0, 0);
+
+            let mut refs_before: u32 = 0;
+            // SAFETY: `mach_task_self_` is valid and `refs_before` is writable stack storage.
+            let kr_before = unsafe {
+                mach_port_get_refs(
+                    mach_task_self_,
+                    anchor.0,
+                    MACH_PORT_RIGHT_SEND,
+                    &mut refs_before,
+                )
+            };
+            assert_eq!(kr_before, 0);
+
+            for _ in 0..32 {
+                let info = probe();
+                assert!(info.total_bytes > 0);
+            }
+
+            let mut refs_after: u32 = 0;
+            // SAFETY: `mach_task_self_` is valid and `refs_after` is writable stack storage.
+            let kr_after = unsafe {
+                mach_port_get_refs(
+                    mach_task_self_,
+                    anchor.0,
+                    MACH_PORT_RIGHT_SEND,
+                    &mut refs_after,
+                )
+            };
+            assert_eq!(kr_after, 0);
+            assert_eq!(refs_after, refs_before);
         }
     }
 }

@@ -5,6 +5,8 @@ use std::io::BufWriter;
 
 use png::{BitDepth, ColorType, Encoder as PngEncoder};
 
+use crate::bitstream::{codes_pow10, codes_pow2};
+use crate::decode::{build_complex_jump_info_from_capture, JumpInfo};
 use crate::encode::common::{
     align_bits_acc, append_nan_section6 as append_section6, compute_scale_params,
     compute_scale_params_from_minmax, maxn_u64, quantize_nonneg, scan_values, write_bits_acc,
@@ -1556,6 +1558,7 @@ pub(crate) fn append_grib2_sections_5_6_7_full_with_jump_info(
                     bits_per_value,
                     decimal_scale_factor,
                     spatial_diff_order,
+                    jump_out,
                 )
             }
         }
@@ -1921,6 +1924,7 @@ fn append_complex_wide_sections_5_6_7(
     bits_per_value: u8,
     decimal_scale_factor: i16,
     spatial_diff_order: u8,
+    jump_out: Option<&mut Option<JumpInfo>>,
 ) -> Result<(), EncodeError> {
     if bits_per_value > 64 {
         return Err(EncodeError::UnsupportedPacking {
@@ -2006,8 +2010,39 @@ fn append_complex_wide_sections_5_6_7(
             effective_order,
             0,
         )?;
+        let sec6_start = out.len();
         append_section6(out, values, scan.has_nan);
+        let sec6_len = out.len() - sec6_start;
+        let sec7_start = out.len();
         out.extend_from_slice(&[0, 0, 0, 5, 7]);
+        if let Some(slot) = jump_out {
+            *slot = Some(build_complex_jump_info_from_capture(
+                0,
+                0,
+                0,
+                scan.has_nan.then_some(sec6_start as u64),
+                scan.has_nan.then_some(sec6_len as u64),
+                (sec7_start + 5) as u64,
+                0,
+                drt,
+                0,
+                0,
+                0,
+                scan.n_coded,
+                sp.ref_f32 as f64,
+                codes_pow2(i32::from(sp.bin_scale)),
+                codes_pow10(-i64::from(sp.dec_scale)),
+                effective_order,
+                0,
+                [0, 0],
+                0,
+                0,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ));
+        }
         return Ok(());
     }
 
@@ -2223,7 +2258,8 @@ fn append_complex_wide_sections_5_6_7(
     let width_bytes = (ngroups * (nbits_gw as usize)).div_ceil(8);
     let len_bytes = (ngroups * (nbits_gl as usize)).div_ceil(8);
     let val_bytes = total_val_bits.div_ceil(8);
-    let sec7_len = 5 + ref_bytes + width_bytes + len_bytes + val_bytes;
+    let hdr_bytes = ref_bytes + width_bytes + len_bytes;
+    let sec7_len = 5 + hdr_bytes + val_bytes;
 
     write_sec5(
         out,
@@ -2240,10 +2276,61 @@ fn append_complex_wide_sections_5_6_7(
         effective_order,
         octets_extra,
     )?;
+    let sec6_start = out.len();
     append_section6(out, values, scan.has_nan);
+    let sec6_len = out.len() - sec6_start;
 
+    let sec7_start = out.len();
     out.extend_from_slice(&(sec7_len as u32).to_be_bytes());
     out.push(7);
+    if let Some(slot) = jump_out {
+        let mut group_starts = Vec::with_capacity(ngroups + 1);
+        let mut group_bit_offsets = Vec::with_capacity(ngroups);
+        let mut group_refs = Vec::with_capacity(ngroups);
+        let mut group_widths = Vec::with_capacity(ngroups);
+        let mut vpos = 0usize;
+        let mut bpos = 0u64;
+        group_starts.push(0);
+        for g in &groups {
+            let gl = g.len;
+            let gw = u16::from(g.width());
+            group_refs.push(u64::try_from(g.min_val).unwrap_or(0));
+            group_widths.push(gw);
+            group_bit_offsets.push(bpos);
+            vpos += gl;
+            bpos += u64::try_from(gl).unwrap_or(0) * u64::from(gw);
+            group_starts.push(vpos);
+        }
+        *slot = Some(build_complex_jump_info_from_capture(
+            0,
+            0,
+            0,
+            scan.has_nan.then_some(sec6_start as u64),
+            scan.has_nan.then_some(sec6_len as u64),
+            (sec7_start + 5) as u64,
+            (sec7_len - 5) as u64,
+            drt,
+            bpv,
+            0,
+            ngroups,
+            scan.n_coded,
+            sp.ref_f32 as f64,
+            codes_pow2(i32::from(sp.bin_scale)),
+            codes_pow10(-i64::from(sp.dec_scale)),
+            effective_order,
+            octets_extra,
+            [
+                u64::try_from(extras[0]).unwrap_or(0),
+                u64::try_from(extras[1]).unwrap_or(0),
+            ],
+            i64::try_from(bias).unwrap_or(0),
+            hdr_bytes,
+            group_starts,
+            group_bit_offsets,
+            group_refs,
+            group_widths,
+        ));
+    }
     {
         let mut bw = DirectBitWriter::new(out);
         if effective_order > 0 {
@@ -3508,5 +3595,74 @@ sys.stdout.buffer.write(struct.pack(f'<{len(vals)}d', *vals))
         )
         .unwrap();
         assert!(!out.is_empty());
+    }
+
+    #[test]
+    fn complex_wide_bpv_over_24_captures_jump_info_and_roundtrips() {
+        use crate::decode::{jump_decode_from_source, DecodeOptions, JumpInfo, RangeSpec};
+        use crate::encode::{encode_grib2_message_with_jump_info, Grib2EncodeSpec, GridSpec};
+
+        let spec = Grib2EncodeSpec {
+            grid: GridSpec::RegularLl {
+                ni: 8,
+                nj: 4,
+                lat_first: 3.0,
+                lat_last: 0.0,
+                lon_first: 0.0,
+                lon_last: 7.0,
+                di: Some(1.0),
+                dj: Some(1.0),
+                i_scans_negatively: false,
+                j_scans_positively: false,
+                j_points_are_consecutive: false,
+                alternative_row_scanning: false,
+                uv_relative_to_grid: false,
+            },
+            ..Default::default()
+        };
+        let vals: Vec<f64> = (0..32)
+            .map(|i| 250.0 + (i as f64) * 1.25 + ((i % 5) as f64) * 0.001)
+            .collect();
+        let const_vals = vec![275.5_f64; 32];
+
+        for order in [0u8, 1, 2] {
+            for case_vals in [&vals, &const_vals] {
+                let (bytes, ji_opt) = encode_grib2_message_with_jump_info(
+                    case_vals.as_slice(),
+                    &spec,
+                    PackingSpec::Complex {
+                        bits_per_value: 32,
+                        decimal_scale_factor: 0,
+                        spatial_diff_order: order,
+                    },
+                    true,
+                )
+                .unwrap();
+                let ji = ji_opt.expect("expected Some(JumpInfo) for Complex bpv=32");
+                let subs = crate::header::scan_bytes(&bytes);
+                let g =
+                    crate::grid::parse_grib2_grid(subs[0].sections[3].unwrap().slice(&bytes), 0);
+                let reparsed = JumpInfo::from_submessage(&bytes, &subs[0], &g, 0)
+                    .unwrap()
+                    .expect("expected reparsed JumpInfo");
+                assert_eq!(ji.to_json(), reparsed.to_json());
+
+                let mut out = vec![0.0_f64; 8];
+                let mut os = OutputSlice::F64(&mut out);
+                jump_decode_from_source(
+                    &bytes.as_slice(),
+                    0,
+                    0,
+                    DecodeOptions::default(),
+                    Some(&ji),
+                    &[RangeSpec { start: 8, len: 8 }],
+                    &mut os,
+                )
+                .unwrap();
+                for (&got, &exp) in out.iter().zip(&case_vals[8..16]) {
+                    assert!((got - exp).abs() <= 1e-4, "got={got} exp={exp}");
+                }
+            }
+        }
     }
 }

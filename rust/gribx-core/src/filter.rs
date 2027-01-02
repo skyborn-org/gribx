@@ -26,7 +26,7 @@ use thiserror::Error;
 use crate::bitstream::{
     signed1_opt, signed4, u16_be, u24_be, u32_be, u32_opt, u64_be, OutputSlice,
 };
-use crate::decode::{decode_submessage, DecodeOptions};
+use crate::decode::{decode_submessage, decoded_value_count, DecodeOptions};
 use crate::encode::sections::is_valueless_grib2_surface;
 use crate::encode::template::{
     patch_sec4_fixed_surface_for_type_of_level, patch_sec4_vertical_tail,
@@ -6610,7 +6610,7 @@ fn process_mutating_job(
         let target_bpv = job.bpv_override.or(inherited_bpv);
         let packing_spec = parse_packing_spec(target_packing, target_bpv, job.dec_scale_override)?;
 
-        let mut values = vec![0.0_f64; meta.grid.number_of_points];
+        let mut values = vec![0.0_f64; decoded_value_count(&msg_buf, repack_sub, &meta.grid)];
         let mut os = OutputSlice::F64(&mut values);
         decode_submessage(
             &msg_buf,
@@ -6671,7 +6671,7 @@ fn process_mutating_job(
         });
         let dec = job.dec_scale_override.unwrap_or(0);
 
-        let mut values = vec![0.0_f64; meta.grid.number_of_points];
+        let mut values = vec![0.0_f64; decoded_value_count(&msg_buf, single_sub, &meta.grid)];
         let mut os = OutputSlice::F64(&mut values);
         decode_submessage(
             &msg_buf,
@@ -8657,9 +8657,10 @@ fn compare_single_message(
         let r_meta =
             extract_submessage_meta(&r_raw, r_sub, reg, config.prefer_local_concepts, false);
 
-        let npts = l_meta.grid.number_of_points;
-        let mut l_vals = vec![0.0_f64; npts];
-        let mut r_vals = vec![0.0_f64; npts];
+        let l_npts = decoded_value_count(&l_raw, l_sub, &l_meta.grid);
+        let r_npts = decoded_value_count(&r_raw, r_sub, &r_meta.grid);
+        let mut l_vals = vec![0.0_f64; l_npts];
+        let mut r_vals = vec![0.0_f64; r_npts];
         let mut l_os = OutputSlice::F64(&mut l_vals);
         let mut r_os = OutputSlice::F64(&mut r_vals);
         decode_submessage(
@@ -8677,33 +8678,37 @@ fn compare_single_message(
             &mut r_os,
         )?;
 
-        for (&a, &b) in l_vals.iter().zip(r_vals.iter()) {
-            match (a.is_nan(), b.is_nan()) {
-                (true, true) => {}
-                (true, false) | (false, true) => {
-                    nan_mask_mismatches += 1;
-                }
-                (false, false) => {
-                    if a.is_infinite() || b.is_infinite() {
-                        if a != b {
-                            value_mismatches += 1;
-                            max_abs = f64::INFINITY;
-                            max_rel = f64::INFINITY;
-                        }
-                    } else {
-                        let diff = (a - b).abs();
-                        let scale = a.abs().max(b.abs());
-                        let rel = if scale > 0.0 { diff / scale } else { 0.0 };
-                        if diff > max_abs {
-                            max_abs = diff;
-                        }
-                        if rel > max_rel {
-                            max_rel = rel;
-                        }
-                        sum_sq_err += diff * diff;
-                        finite_count += 1;
-                        if diff > config.atol + config.rtol * scale {
-                            value_mismatches += 1;
+        if l_npts != r_npts {
+            value_mismatches = l_npts.max(r_npts);
+        } else {
+            for (&a, &b) in l_vals.iter().zip(r_vals.iter()) {
+                match (a.is_nan(), b.is_nan()) {
+                    (true, true) => {}
+                    (true, false) | (false, true) => {
+                        nan_mask_mismatches += 1;
+                    }
+                    (false, false) => {
+                        if a.is_infinite() || b.is_infinite() {
+                            if a != b {
+                                value_mismatches += 1;
+                                max_abs = f64::INFINITY;
+                                max_rel = f64::INFINITY;
+                            }
+                        } else {
+                            let diff = (a - b).abs();
+                            let scale = a.abs().max(b.abs());
+                            let rel = if scale > 0.0 { diff / scale } else { 0.0 };
+                            if diff > max_abs {
+                                max_abs = diff;
+                            }
+                            if rel > max_rel {
+                                max_rel = rel;
+                            }
+                            sum_sq_err += diff * diff;
+                            finite_count += 1;
+                            if diff > config.atol + config.rtol * scale {
+                                value_mismatches += 1;
+                            }
                         }
                     }
                 }
@@ -12104,5 +12109,59 @@ mod tests {
         assert!(last.done);
         assert_eq!(last.messages_done, 2);
         assert_eq!(last.messages_total, Some(2));
+    }
+
+    #[test]
+    fn grib1_matrix_compare_and_repack_decode_full_matrix() {
+        let reg = Registry::global();
+        let dir = TempDir::new("matrix_compare_repack");
+        let raw_a: Vec<u8> = (1u8..=16u8).collect();
+        let mut raw_b = raw_a.clone();
+        raw_b[12] = 99;
+        let msg_a = crate::test_support::build_grib1_matrix_message(&raw_a, 2, 2);
+        let msg_b = crate::test_support::build_grib1_matrix_message(&raw_b, 2, 2);
+
+        let pa = dir.path.join("a.grib1");
+        let pa2 = dir.path.join("a2.grib1");
+        let pb = dir.path.join("b.grib1");
+        let p_out = dir.path.join("repack.grib1");
+        fs::write(&pa, &msg_a).unwrap();
+        fs::write(&pa2, &msg_a).unwrap();
+        fs::write(&pb, &msg_b).unwrap();
+
+        let cmp_cfg = CompareConfig {
+            check_values: true,
+            ..CompareConfig::default()
+        };
+        let eq_rep = compare_grib_files(&pa, &pa2, &cmp_cfg, reg).unwrap();
+        assert!(eq_rep.is_equal);
+        assert_eq!(eq_rep.compared_count, 1);
+
+        let diff_rep = compare_grib_files(&pa, &pb, &cmp_cfg, reg).unwrap();
+        assert!(!diff_rep.is_equal);
+        assert_eq!(diff_rep.differing_messages.len(), 1);
+        assert_eq!(diff_rep.differing_messages[0].value_mismatches, 1);
+
+        // Repack decodes all 16 matrix values cleanly before template grid-point check.
+        let repack_err = repack_grib_file(
+            &pa,
+            &p_out,
+            &RepackConfig {
+                packing: "grid_simple".to_string(),
+                ..RepackConfig::default()
+            },
+            reg,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                repack_err,
+                FilterError::Encode(EncodeError::GridSizeMismatch {
+                    expected: 4,
+                    actual: 16
+                })
+            ),
+            "expected GridSizeMismatch after 16-value decode, got: {repack_err:?}"
+        );
     }
 }

@@ -58,6 +58,18 @@ impl Default for DecodeOptions {
     }
 }
 
+#[inline]
+pub(crate) fn grib1_matrix_value_count(sec4: &[u8], base_points: usize) -> usize {
+    if sec4.len() >= 18 && (sec4[3] & 0xf0) == 0x10 {
+        let nr = u16::from_be_bytes([sec4[14], sec4[15]]) as usize;
+        let nc = u16::from_be_bytes([sec4[16], sec4[17]]) as usize;
+        if nr > 0 && nc > 0 {
+            return base_points.saturating_mul(nr).saturating_mul(nc);
+        }
+    }
+    base_points
+}
+
 /// Return the number of decoded scalar elements produced by [`decode_submessage`] for `sub`.
 ///
 /// For most messages this equals `grid.number_of_points`. For GRIB1 `grid_simple_matrix`
@@ -69,18 +81,7 @@ pub fn decoded_value_count(data: &[u8], sub: &SubmessageRef, grid: &GridInfo) ->
         if let Some(sec4_span) = sub.sections[4] {
             let sec4 = sec4_span.slice(data);
             if sec4.len() >= 24 {
-                let data_flag = sec4[3];
-                let sh = (data_flag & 0x80) != 0;
-                let complex = (data_flag & 0x40) != 0;
-                let int_pts = (data_flag & 0x20) != 0;
-                let add_flag = (data_flag & 0x10) != 0;
-                if !sh && !complex && !int_pts && add_flag {
-                    let nr = u16::from_be_bytes([sec4[14], sec4[15]]) as usize;
-                    let nc = u16::from_be_bytes([sec4[16], sec4[17]]) as usize;
-                    if nr > 0 && nc > 0 {
-                        return grid.number_of_points.saturating_mul(nr).saturating_mul(nc);
-                    }
-                }
+                return grib1_matrix_value_count(sec4, grid.number_of_points);
             }
         }
     }
