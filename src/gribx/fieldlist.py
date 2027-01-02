@@ -2169,39 +2169,24 @@ class FieldList(Sequence[Field]):
                 decoded = decoded.astype(np_dt, copy=False)
             return decoded.reshape((count,) + field_shape)
 
-        # Fast path: single non-catalog source decodes in one batch when all entries share
-        # alt_scan, or in two split batches when flatten=True mixes 1D and 2D grids.
-        if len(self._sources) == 1 and not self._sources[0].is_catalog_lazy:
+        # Fast path: single non-catalog source with uniform alt_scan decodes straight into one buffer;
+        # mixed 1D/2D grids under flatten=True fall through to the grouped decode+scatter path below.
+        if (
+            len(self._sources) == 1
+            and not self._sources[0].is_catalog_lazy
+            and (
+                apply_alternative_row_scan is not None
+                or not flatten
+                or len({len(sh) == 2 for sh in shapes}) == 1
+            )
+        ):
             idx = self._sources[0].index
             assert idx is not None
-            if apply_alternative_row_scan is None and flatten:
-                alt_true_pos: list[int] = []
-                alt_true_msgs: list[int] = []
-                alt_false_pos: list[int] = []
-                alt_false_msgs: list[int] = []
-                for pos, ((_, m), sh) in enumerate(zip(self._entries, shapes)):
-                    if len(sh) == 2:
-                        alt_true_pos.append(pos)
-                        alt_true_msgs.append(m)
-                    else:
-                        alt_false_pos.append(pos)
-                        alt_false_msgs.append(m)
-                if alt_true_msgs and alt_false_msgs:
-                    out = np.empty((n,) + field_shape, dtype=np_dt)
-                    out[alt_true_pos] = _decode_and_shape(
-                        idx.decode_batch, alt_true_msgs, len(alt_true_msgs), True
-                    )
-                    out[alt_false_pos] = _decode_and_shape(
-                        idx.decode_batch, alt_false_msgs, len(alt_false_msgs), False
-                    )
-                    return out
-                entry_alt = bool(alt_true_msgs)
-            else:
-                entry_alt = (
-                    (len(shapes[0]) == 2)
-                    if apply_alternative_row_scan is None
-                    else bool(apply_alternative_row_scan)
-                )
+            entry_alt = (
+                (len(shapes[0]) == 2)
+                if apply_alternative_row_scan is None
+                else bool(apply_alternative_row_scan)
+            )
             msg_indices = [m for _, m in self._entries]
             return _decode_and_shape(idx.decode_batch, msg_indices, n, entry_alt)
 
