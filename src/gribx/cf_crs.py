@@ -169,6 +169,18 @@ def _build_cf_attrs_and_wkt(
             "longitude_of_prime_meridian": 0.0,
             **earth_attrs,
         }
+        if grid_type == "reduced_gg":
+            cf_attrs["grid_type"] = "reduced_gg"
+            pl_raw = spec.get("pl")
+            if pl_raw is not None:
+                cf_attrs["pl"] = [int(v) for v in pl_raw]
+            n_raw = spec.get("N")
+            if n_raw is not None:
+                cf_attrs["N"] = int(n_raw)
+            for key in ("lat_first", "lat_last", "lon_first", "lon_last"):
+                val = spec.get(key)
+                if val is not None:
+                    cf_attrs[key] = _clean_zero(float(val))
         wkt = (
             f'GEOGCRS["undefined",DATUM["undefined",{ellipsoid}],'
             f'PRIMEM["Greenwich",0,{_DEG_UNIT},ID["EPSG",8901]],{_ELLIPSOIDAL_CS}]'
@@ -498,6 +510,15 @@ def _build_cf_attrs_and_wkt(
     return cf_attrs
 
 
+def _clone_crs_attrs(attrs: dict[str, Any] | None) -> dict[str, Any] | None:
+    if attrs is None:
+        return None
+    out = dict(attrs)
+    if isinstance(out.get("pl"), list):
+        out["pl"] = list(out["pl"])
+    return out
+
+
 def cf_crs_from_grid_spec(spec: Mapping[str, Any]) -> dict[str, Any] | None:
     """Build CF-1.8 grid_mapping attributes (including WKT2) from ``GribIndex.grid_spec()``.
 
@@ -511,14 +532,14 @@ def cf_crs_from_grid_spec(spec: Mapping[str, Any]) -> dict[str, Any] | None:
         cache_key = (md5, earth_tuple)
         cached = _CF_CRS_CACHE.get(cache_key)
         if cached is not None or cache_key in _CF_CRS_CACHE:
-            return dict(cached) if cached is not None else None
+            return _clone_crs_attrs(cached)
 
     result = _build_cf_attrs_and_wkt(spec, earth_attrs, ellipsoid, r_eq)
     if cache_key is not None:
         if len(_CF_CRS_CACHE) >= _CRS_CACHE_MAX:
             _CF_CRS_CACHE.clear()
         _CF_CRS_CACHE[cache_key] = result
-    return dict(result) if result is not None else None
+    return _clone_crs_attrs(result)
 
 
 def _first_valid_msg_idx(arr: Any) -> int | None:
@@ -588,9 +609,12 @@ def resolve_dataset_crs_mapping(
         if md5_val is not None:
             ds_grid_key: tuple[Any, ...] = (md5_val, earth_tuple)
         else:
+            pl_key = tuple(crs_attrs["pl"]) if isinstance(crs_attrs.get("pl"), list) else None
             ds_grid_key = (
                 crs_attrs.get("grid_mapping_name"),
                 crs_attrs.get("crs_wkt"),
+                crs_attrs.get("grid_type"),
+                pl_key,
             )
 
         crs_name = grid_key_to_crs_name.get(ds_grid_key)
