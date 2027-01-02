@@ -5,7 +5,8 @@ use std::io::BufWriter;
 
 use png::{BitDepth, ColorType, Encoder as PngEncoder};
 
-use crate::decode::{build_complex_jump_info_from_capture, codes_pow10, codes_pow2, JumpInfo};
+use crate::bitstream::{codes_pow10, codes_pow2};
+use crate::decode::{build_complex_jump_info_from_capture, JumpInfo};
 use crate::encode::common::{
     align_bits_acc, append_nan_section6 as append_section6, compute_scale_params,
     compute_scale_params_from_minmax, maxn_u64, quantize_nonneg, scan_values, write_bits_acc,
