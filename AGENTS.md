@@ -190,7 +190,23 @@ RUSTFLAGS="-D warnings" PROPTEST_CASES=128 ./tools/with_ramdisk.sh cargo test --
   PYTHONDONTWRITEBYTECODE=1 "$TMPDIR/docs-venv/bin/python" -B tools/build_docs.py --output "$TMPDIR/gribx-docs-html"
 '
 
-# 7. Eject macOS RAM disk when finished
+# 7. Source distribution (sdist) build & unpacked rebuild smoke test (mirrors CI build_sdist;
+#    run on Linux/CI/compute node, or on macOS strictly via RAM disk)
+./tools/with_ramdisk.sh sh -c '
+  set -euo pipefail
+  PYTHONDONTWRITEBYTECODE=1 maturin sdist --out "$TMPDIR/sdist-out"
+  mkdir -p "$TMPDIR/sdist-verify/src" "$TMPDIR/sdist-verify/target"
+  tar -xzf "$TMPDIR/sdist-out"/gribx-*.tar.gz -C "$TMPDIR/sdist-verify/src"
+  UNPACKED=$(find "$TMPDIR/sdist-verify/src" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+  cd "$TMPDIR/sdist-verify"
+  python3 -B -m venv "$TMPDIR/sdist-verify/venv"
+  "$TMPDIR/sdist-verify/venv/bin/python" -B -m pip install --no-cache-dir "maturin>=1.0,<2.0" numpy xarray
+  CARGO_TARGET_DIR="$TMPDIR/sdist-verify/target" PYTHONDONTWRITEBYTECODE=1 \
+    "$TMPDIR/sdist-verify/venv/bin/python" -B -m pip install --no-cache-dir --no-build-isolation --no-deps "$UNPACKED"
+  PYTHONDONTWRITEBYTECODE=1 "$TMPDIR/sdist-verify/venv/bin/python" -B -c "import gribx; print(gribx.__version__, gribx.registry_info())"
+'
+
+# 8. Eject macOS RAM disk when finished
 tools/with_ramdisk.sh --eject
 ```
 
