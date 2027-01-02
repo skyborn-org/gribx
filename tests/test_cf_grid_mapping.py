@@ -954,3 +954,93 @@ def test_ncep_32769_coordinates_and_cf_crs_pyproj_parity() -> None:
     )
     c_am = gribx.GribIndex.from_bytes(raw_am).grid_coordinates(0)
     np.testing.assert_allclose(c_am["longitudes"][0], [170.0, 175.0, 180.0, 185.0, 190.0], atol=1e-6)
+
+
+def test_reduced_gg_cf_crs_includes_pl_and_gribx_contract_shapes(tmp_path: Path) -> None:
+    """Verify reduced_gg CF CRS exposes pl/bounds and matches gribx cf_grid_mapping False/True contracts."""
+    pyproj = pytest.importorskip("pyproj")
+    import gribx
+    from gribx.cf_crs import cf_crs_from_grid_spec
+
+    pl_rgg = [18, 22, 22, 18]
+    rgg_spec = {
+        "grid_type": "reduced_gg",
+        "family": "reduced_gg",
+        "N": 2,
+        "pl": list(pl_rgg),
+        "lat_first": 59.444,
+        "lat_last": -59.444,
+        "lon_first": 0.0,
+        "lon_last": 340.0,
+        "md5_grid_section": "deadbeef" * 4,
+        "earth": {"is_oblate": False, "radius_m": 6371229.0, "major_axis_m": None, "minor_axis_m": None},
+    }
+    crs_attrs = cf_crs_from_grid_spec(rgg_spec)
+    assert crs_attrs is not None
+    assert crs_attrs["grid_mapping_name"] == "latitude_longitude"
+    assert crs_attrs["grid_type"] == "reduced_gg"
+    assert crs_attrs["pl"] == pl_rgg
+    assert crs_attrs["N"] == 2
+    assert crs_attrs["lat_first"] == pytest.approx(59.444)
+    assert crs_attrs["lat_last"] == pytest.approx(-59.444)
+    assert pyproj.CRS.from_cf(dict(crs_attrs)) == pyproj.CRS.from_wkt(crs_attrs["crs_wkt"])
+
+    # Mutating returned pl list must not corrupt cached CRS attributes
+    crs_attrs["pl"].append(999)
+    crs_attrs_cached = cf_crs_from_grid_spec(rgg_spec)
+    assert crs_attrs_cached is not None
+    assert crs_attrs_cached["pl"] == pl_rgg
+
+    # End-to-end GRIB2 reduced_gg: cf_grid_mapping=False vs cf_grid_mapping=True
+    rgg_raw = gribx.encode_grib2_message(
+        np.linspace(260.0, 295.0, sum(pl_rgg), dtype=np.float64),
+        _base_meta(
+            gridType="reduced_gg",
+            N=2,
+            pl=pl_rgg,
+            latitudeOfFirstGridPointInDegrees=59.444,
+            latitudeOfLastGridPointInDegrees=-59.444,
+            longitudeOfFirstGridPointInDegrees=0.0,
+            longitudeOfLastGridPointInDegrees=340.0,
+        ),
+    )
+    rgg_path = tmp_path / "reduced_gg_contract.grib2"
+    rgg_path.write_bytes(rgg_raw)
+
+    with gribx.open_dataset(rgg_path, cf_grid_mapping=False) as ds_default:
+        assert "crs" not in ds_default.coords
+        assert ds_default["t"].attrs["GRIB_gridType"] == "reduced_gg"
+        np.testing.assert_array_equal(ds_default["t"].attrs["GRIB_pl"], np.asarray(pl_rgg))
+
+    with gribx.open_dataset(rgg_path, cf_grid_mapping=True) as ds_cf:
+        assert "crs" in ds_cf.coords
+        assert ds_cf["t"].attrs["grid_mapping"] == "crs"
+        assert ds_cf.coords["crs"].attrs["grid_mapping_name"] == "latitude_longitude"
+        assert list(ds_cf.coords["crs"].attrs["pl"]) == pl_rgg
+        assert ds_cf.coords["crs"].attrs["grid_type"] == "reduced_gg"
+
+    # End-to-end GRIB2 nested HEALPix: cf_grid_mapping=False vs cf_grid_mapping=True
+    hp_raw = gribx.encode_grib2_message(
+        np.linspace(260.0, 295.0, 12 * 2 * 2, dtype=np.float64),
+        _base_meta(
+            gridType="healpix",
+            Nside=2,
+            orderingConvention="nested",
+            longitudeOfFirstGridPointInDegrees=45.0,
+        ),
+    )
+    hp_path = tmp_path / "healpix_nested_contract.grib2"
+    hp_path.write_bytes(hp_raw)
+
+    with gribx.open_dataset(hp_path, cf_grid_mapping=False) as ds_hp_def:
+        assert "crs" not in ds_hp_def.coords
+        assert ds_hp_def["t"].attrs["GRIB_gridType"] == "healpix"
+        assert ds_hp_def["t"].attrs["GRIB_Nside"] == 2
+        assert ds_hp_def["t"].attrs["GRIB_orderingConvention"] == "nested"
+
+    with gribx.open_dataset(hp_path, cf_grid_mapping=True) as ds_hp_cf:
+        assert "crs" in ds_hp_cf.coords
+        assert ds_hp_cf["t"].attrs["grid_mapping"] == "crs"
+        assert ds_hp_cf.coords["crs"].attrs["grid_mapping_name"] == "healpix"
+        assert ds_hp_cf.coords["crs"].attrs["healpix_nside"] == 2
+        assert ds_hp_cf.coords["crs"].attrs["indexing_scheme"] == "nested"
