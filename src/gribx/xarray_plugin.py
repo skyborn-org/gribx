@@ -925,6 +925,13 @@ class GribxDataStore(AbstractDataStore):
         self.ds = None
 
 
+def _apply_memory_cache(ds: xr.Dataset, cache: bool | None) -> None:
+    if cache is True:
+        for var in ds.variables.values():
+            if isinstance(var._data, xr.core.indexing.LazilyIndexedArray):
+                var.data = xr.core.indexing.MemoryCachedArray(var._data)
+
+
 def _decode_store_to_dataset(
     store: GribxDataStore,
     *,
@@ -963,10 +970,7 @@ def _decode_store_to_dataset(
             coord_names.update(store._crs_coord_names)
         ds = xr.Dataset(vars_dict, attrs=attrs)
         ds = ds.set_coords(coord_names.intersection(vars_dict))
-        if cache is True:
-            for var in ds.variables.values():
-                if isinstance(var._data, xr.core.indexing.LazilyIndexedArray):
-                    var.data = xr.core.indexing.MemoryCachedArray(var._data)
+        _apply_memory_cache(ds, cache)
         ds.set_close(store.close)
         ds.encoding = encoding
     return ds
