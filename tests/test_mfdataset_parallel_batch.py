@@ -1082,10 +1082,10 @@ def test_open_mfdataset_falls_back_on_nonconcat_coord_mismatches(tmp_path: Path)
         )
     )
 
-    with (
-        gribx.open_dataset(p_ns, backend_kwargs={"squeeze": False}) as d_ns,
-        gribx.open_dataset(p_sn, backend_kwargs={"squeeze": False}) as d_sn,
-    ):
+    def _open_mf_input(path: Path) -> xr.Dataset:
+        return mf_mod._decode_store_to_dataset(mf_mod.GribxDataStore(path, squeeze=False))
+
+    with _open_mf_input(p_ns) as d_ns, _open_mf_input(p_sn) as d_sn:
         assert mf_mod._unwrap_gribx_ondisk_array(d_ns._variables["t"]._data) is not None
         assert mf_mod._unwrap_gribx_ondisk_array(d_sn._variables["t"]._data) is not None
         assert mf_mod._find_lazy_concat_dim([d_ns, d_sn], "by_coords", None) is None
@@ -1131,10 +1131,7 @@ def test_open_mfdataset_falls_back_on_nonconcat_coord_mismatches(tmp_path: Path)
             return ds.assign_coords(isobaricInhPa=np.array([500.0, 850.0], dtype=np.float64))
         return ds
 
-    with (
-        gribx.open_dataset(p_lvl0, backend_kwargs={"squeeze": False}) as d_l0,
-        gribx.open_dataset(p_lvl1, backend_kwargs={"squeeze": False}) as d_l1,
-    ):
+    with _open_mf_input(p_lvl0) as d_l0, _open_mf_input(p_lvl1) as d_l1:
         d_l0_swapped = _assign_swapped_levels(d_l0)
         assert mf_mod._unwrap_gribx_ondisk_array(d_l0_swapped._variables["t"]._data) is not None
         assert mf_mod._unwrap_gribx_ondisk_array(d_l1._variables["t"]._data) is not None
@@ -1163,10 +1160,7 @@ def test_open_mfdataset_falls_back_on_nonconcat_coord_mismatches(tmp_path: Path)
             ]
 
     # 3. Disjoint vertical levels ([500, 850] vs [200, 1000]) fall back cleanly to join="outer"
-    with (
-        gribx.open_dataset(p_lvl0, backend_kwargs={"squeeze": False}) as d_l0,
-        gribx.open_dataset(p_disjoint, backend_kwargs={"squeeze": False}) as d_dj,
-    ):
+    with _open_mf_input(p_lvl0) as d_l0, _open_mf_input(p_disjoint) as d_dj:
         assert mf_mod._unwrap_gribx_ondisk_array(d_l0._variables["t"]._data) is not None
         assert mf_mod._unwrap_gribx_ondisk_array(d_dj._variables["t"]._data) is not None
         assert mf_mod._find_lazy_concat_dim([d_l0, d_dj], "concat", "time") is None
