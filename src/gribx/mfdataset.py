@@ -27,9 +27,12 @@ from .hypercube import (
     expand_item,
 )
 from .xarray_plugin import (
+    _DECODE_PARAM_NAMES,
     GribxBackendArray,
+    GribxBackendEntrypoint,
     GribxDataStore,
     _decode_store_to_dataset,
+    _merge_open_kwargs,
     _prune_preferred_chunks,
     apply_preferred_chunks,
     compute_preferred_chunks,
@@ -53,11 +56,14 @@ def _is_identity_lazily_indexed(arr: xr.core.indexing.LazilyIndexedArray) -> boo
 
 def _unwrap_gribx_ondisk_array(data: Any) -> GribxOnDiskArray | None:
     cur = data
-    for _ in range(6):
+    for _ in range(8):
         if isinstance(cur, GribxOnDiskArray):
             return cur
         if isinstance(cur, GribxBackendArray):
             return cur.array
+        if isinstance(cur, xr.core.indexing.MemoryCachedArray):
+            cur = cur.array
+            continue
         if isinstance(cur, xr.core.indexing.LazilyIndexedArray):
             if not _is_identity_lazily_indexed(cur):
                 return None
@@ -660,6 +666,7 @@ def _combine_lazy_mfdataset(
     compat: str,
     combine_attrs: str,
     parallel: bool = True,
+    cache: bool | None = None,
 ) -> xr.Dataset | None:
     resolved = _find_lazy_concat_dim(datasets, combine, concat_dim)
     if resolved is None:
@@ -768,7 +775,9 @@ def _combine_lazy_mfdataset(
             concat_axis = ref_var.dims.index(cdim)
             mf_arr = GribxMultiFileArray(sub_arrays, concat_axis, parallel=parallel)
             out_dims = ref_var.dims
-        lazy_data = xr.core.indexing.LazilyIndexedArray(mf_arr)
+        lazy_data: Any = xr.core.indexing.LazilyIndexedArray(mf_arr)
+        if cache is True:
+            lazy_data = xr.core.indexing.MemoryCachedArray(lazy_data)
         enc = dict(ref_var.encoding)
         if "dtype" in enc:
             enc["dtype"] = mf_arr.dtype
@@ -849,7 +858,7 @@ def open_mfdataset(
     paths: Any,
     *,
     filter_by_keys: Mapping[str, Any] | None = None,
-    engine: str | None = None,
+    engine: str | type[Any] | None = None,
     preprocess: Callable[[xr.Dataset], xr.Dataset] | None = None,
     combine: str = "by_coords",
     parallel: bool = True,
@@ -873,46 +882,38 @@ def open_mfdataset(
     and optional Dask chunking), and combines them via ``xr.combine_by_coords``
     or ``xr.concat`` with zero spatial interpolation.
     """
-    if engine is not None and engine != "gribx":
+    if engine is not None and engine not in ("gribx", GribxBackendEntrypoint):
         raise ValueError("only engine=='gribx' is supported")
 
     file_paths = _resolve_paths(paths)
     defs_list = defs_list_or_none(definitions_path)
 
-    backend_kwargs = dict(kwargs.pop("backend_kwargs", {}) or {})
-    if cf_grid_mapping:
-        backend_kwargs["cf_grid_mapping"] = True
+    merge_input = dict(kwargs)
+    if filter_by_keys is not None:
+        merge_input["filter_by_keys"] = filter_by_keys
     if storage_options is not None:
-        backend_kwargs["storage_options"] = storage_options
+        merge_input["storage_options"] = storage_options
+    if header_probe is not None:
+        merge_input["header_probe"] = header_probe
+    backend_kwargs, raw_decode_kwargs, _forward_kwargs = _merge_open_kwargs(
+        merge_input,
+        cf_grid_mapping=cf_grid_mapping,
+        caller="open_mfdataset",
+    )
     bk_index_url = backend_kwargs.pop("index_url", None)
     effective_index_url = index_url if index_url is not None else bk_index_url
     per_source_index_urls = resolve_per_source_index_urls(file_paths, effective_index_url)
-    if header_probe is not None:
-        backend_kwargs["header_probe"] = header_probe
-    user_squeeze = backend_kwargs.pop("squeeze", kwargs.pop("squeeze", True))
-    if filter_by_keys is not None:
-        merged_fbk = dict(backend_kwargs.get("filter_by_keys") or {})
-        merged_fbk.update(filter_by_keys)
-        backend_kwargs["filter_by_keys"] = merged_fbk
+    user_squeeze = backend_kwargs.pop("squeeze", True)
     if defs_list is not None and "definitions_path" not in backend_kwargs:
         backend_kwargs["definitions_path"] = defs_list
     # Keep length-1 header dimensions (e.g. time, step) during combine so
     # xr.combine_by_coords can concatenate cleanly across files.
     backend_kwargs["squeeze"] = False
 
-    decode_param_names = {
-        "mask_and_scale",
-        "decode_times",
-        "concat_characters",
-        "decode_coords",
-        "drop_variables",
-        "use_cftime",
-        "decode_timedelta",
-    }
-    decode_kwargs = {k: kwargs.pop(k) for k in list(kwargs) if k in decode_param_names}
-    if kwargs:
-        for k, v in kwargs.items():
-            backend_kwargs.setdefault(k, v)
+    decode_kwargs = {k: v for k, v in raw_decode_kwargs.items() if k in _DECODE_PARAM_NAMES}
+    effective_cache: bool | None = False if chunks is not None else decode_kwargs.get("cache")
+    if chunks is not None and decode_kwargs.get("cache") is True:
+        decode_kwargs["cache"] = False
 
     if skip_corrupted and "grib_errors" not in backend_kwargs:
         backend_kwargs["grib_errors"] = "warn"
@@ -998,6 +999,7 @@ def open_mfdataset(
                 compat=compat,
                 combine_attrs=combine_attrs,
                 parallel=parallel,
+                cache=effective_cache,
             )
             if maybe_combined is not None:
                 combined = maybe_combined

@@ -873,3 +873,194 @@ def test_decode_cf_and_cache_kwargs_across_shared_xarray_readers(tmp_path: Path)
     if hasattr(xr, "DataTree"):
         with pytest.raises(TypeError, match="unexpected keyword argument 'unknown_kwarg'"):
             gribx.open_datatree(single_path, unknown_kwarg=True)
+
+
+def test_open_mfdataset_decode_cf_cache_and_engine_parity(tmp_path: Path) -> None:
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from gribx.xarray_plugin import GribxBackendEntrypoint
+
+    pl_vals_0 = np.linspace(250.0, 261.0, 12, dtype=np.float64).reshape(3, 4)
+    pl_vals_1 = pl_vals_0 + 2.0
+
+    raw_0 = _encode_g2_grid(pl_vals_0, shortName="t", typeOfLevel="isobaricInhPa", level=500, forecastTime=6)
+    raw_1 = _encode_g2_grid(pl_vals_1, shortName="t", typeOfLevel="isobaricInhPa", level=500, forecastTime=12)
+
+    p0 = tmp_path / "mf_step06.grib2"
+    p1 = tmp_path / "mf_step12.grib2"
+    p0.write_bytes(raw_0)
+    p1.write_bytes(raw_1)
+    expected = np.stack([pl_vals_0, pl_vals_1], axis=0).astype(np.float32)
+
+    # 1. decode_cf=False / True with cf_grid_mapping=True and engine=GribxBackendEntrypoint
+    with gribx.open_mfdataset(
+        [p0, p1],
+        decode_cf=False,
+        cache=False,
+        cf_grid_mapping=True,
+        engine=GribxBackendEntrypoint,
+    ) as ds_raw:
+        assert not np.issubdtype(ds_raw["time"].dtype, np.datetime64)
+        assert not np.issubdtype(ds_raw["step"].dtype, np.timedelta64)
+        assert "crs" in ds_raw.data_vars
+        assert "crs" not in ds_raw.coords
+        assert not _has_memory_cached_array(ds_raw["t"].variable._data)
+        np.testing.assert_allclose(ds_raw["t"].to_numpy(), expected, atol=1e-2)
+
+    with gribx.open_mfdataset(
+        [p0, p1],
+        decode_cf=True,
+        cache=True,
+        cf_grid_mapping=True,
+        engine=GribxBackendEntrypoint,
+    ) as ds_cached:
+        assert np.issubdtype(ds_cached["time"].dtype, np.datetime64)
+        assert np.issubdtype(ds_cached["step"].dtype, np.timedelta64)
+        assert "crs" in ds_cached.coords
+        assert isinstance(ds_cached["t"].variable._data, xr.core.indexing.MemoryCachedArray)
+        # Lazy open must not force eager reads into a NumpyIndexingAdapter before indexing.
+        assert not isinstance(
+            ds_cached["t"].variable._data.array,
+            xr.core.indexing.NumpyIndexingAdapter,
+        )
+        arr = ds_cached["t"].to_numpy()
+        assert isinstance(
+            ds_cached["t"].variable._data.array,
+            xr.core.indexing.NumpyIndexingAdapter,
+        )
+        np.testing.assert_allclose(arr, expected, atol=1e-2)
+
+    with gribx.open_mfdataset([p0, p1], engine="gribx", cache=False) as ds_str_engine:
+        assert not _has_memory_cached_array(ds_str_engine["t"].variable._data)
+        np.testing.assert_allclose(ds_str_engine["t"].to_numpy(), expected, atol=1e-2)
+
+    with pytest.raises(ValueError, match="only engine=='gribx' is supported"):
+        gribx.open_mfdataset([p0, p1], engine="netcdf4")
+
+    with pytest.raises(TypeError, match="unexpected keyword argument 'unknown_kwarg'"):
+        gribx.open_mfdataset([p0, p1], unknown_kwarg=True)
+
+    # 2. chunks must disable MemoryCachedArray even when cache=True or cache=None
+    pytest.importorskip("dask")
+    for cache_opt in (None, True):
+        with gribx.open_mfdataset([p0, p1], chunks="auto", cache=cache_opt) as ds_chunked:
+            assert ds_chunked["t"].chunks is not None
+            assert not _has_memory_cached_array(ds_chunked["t"].variable._data)
+            np.testing.assert_allclose(ds_chunked["t"].to_numpy(), expected, atol=1e-2)
+
+    # 3. Remote HTTP multi-file fixture with decode_cf, cache, and engine=GribxBackendEntrypoint
+    idx_0 = (
+        json.dumps(
+            {
+                "param": "t",
+                "levtype": "pl",
+                "levelist": "500",
+                "date": "20240101",
+                "time": "0000",
+                "step": "6",
+                "_offset": 0,
+                "_length": len(raw_0),
+            }
+        )
+        + "\n"
+    ).encode()
+    idx_1 = (
+        json.dumps(
+            {
+                "param": "t",
+                "levtype": "pl",
+                "levelist": "500",
+                "date": "20240101",
+                "time": "0000",
+                "step": "12",
+                "_offset": 0,
+                "_length": len(raw_1),
+            }
+        )
+        + "\n"
+    ).encode()
+    objects: dict[str, bytes] = {
+        "/step06.grib2": raw_0,
+        "/step06.grib2.index": idx_0,
+        "/step12.grib2": raw_1,
+        "/step12.grib2.index": idx_1,
+    }
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_HEAD(self) -> None:
+            payload = objects.get(self.path)
+            if payload is None:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Accept-Ranges", "bytes")
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            payload = objects.get(self.path)
+            if payload is None:
+                self.send_response(404)
+                self.end_headers()
+                return
+            rng = self.headers.get("Range")
+            if rng and rng.startswith("bytes="):
+                s_str, e_str = rng[6:].split("-", 1)
+                start = int(s_str)
+                end = min(int(e_str), len(payload) - 1) if e_str else len(payload) - 1
+                body = payload[start : end + 1]
+                self.send_response(206)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{len(payload)}")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=srv.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+        urls = [f"{base_url}/step06.grib2", f"{base_url}/step12.grib2"]
+
+        with gribx.open_mfdataset(
+            urls,
+            decode_cf=False,
+            cache=False,
+            engine=GribxBackendEntrypoint,
+            header_probe=False,
+        ) as ds_rem_raw:
+            assert not np.issubdtype(ds_rem_raw["time"].dtype, np.datetime64)
+            assert not np.issubdtype(ds_rem_raw["step"].dtype, np.timedelta64)
+            assert not _has_memory_cached_array(ds_rem_raw["t"].variable._data)
+            np.testing.assert_allclose(ds_rem_raw["t"].to_numpy(), expected, atol=1e-2)
+
+        with gribx.open_mfdataset(
+            urls,
+            decode_cf=True,
+            cache=True,
+            engine=GribxBackendEntrypoint,
+            header_probe=False,
+        ) as ds_rem_cached:
+            assert np.issubdtype(ds_rem_cached["time"].dtype, np.datetime64)
+            assert np.issubdtype(ds_rem_cached["step"].dtype, np.timedelta64)
+            assert isinstance(ds_rem_cached["t"].variable._data, xr.core.indexing.MemoryCachedArray)
+            assert not isinstance(
+                ds_rem_cached["t"].variable._data.array,
+                xr.core.indexing.NumpyIndexingAdapter,
+            )
+            np.testing.assert_allclose(ds_rem_cached["t"].to_numpy(), expected, atol=1e-2)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=5.0)
