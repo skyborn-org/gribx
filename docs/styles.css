@@ -302,7 +302,7 @@ pre {
   gap: 5px;
   height: 26px;
   padding: 0 8px;
-  border: 1px solid var(--line-strong);
+  border: 1px solid var(--line-control);
   background: var(--bg-raised);
   color: var(--ink-strong);
   white-space: nowrap;

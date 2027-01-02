@@ -116,6 +116,7 @@ AUDITED_CONTROL_SELECTORS = frozenset(
         ".rel-chip",
         ".btn-block",
         ".invert-block",
+        ".nav-more-btn",
     }
 )
 

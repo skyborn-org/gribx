@@ -6,6 +6,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.9.1] - 2027-01-02
+
+### Added
+- **Rust prefix `grid_spec` inspection & remote contract fixes (#389)**: exposed `grid_spec` directly from Rust prefix inspection without full-file scans and resolved remote contract edge cases.
+- **`FieldList` API extensions & bounded `FieldTable` previews (#368, #379)**: extended core `FieldList` APIs while delegating heavy exports lazily, and bounded `FieldTable` `repr` previews with aligned plain-text columns.
+- **`reduced_gg` CF CRS attributes & `xarray` reader parity (#366, #369, #390)**: attached `reduced_gg` `pl` arrays and grid bounds to CF CRS metadata, set `supports_groups = True` on `GribxBackendEntrypoint`, and accepted `decode_cf` and `cache` kwargs in the shared `xarray` reader path.
+- **Structured CLI JSON error envelopes (#380)**: emitted structured JSON error envelopes on `stderr` when `--json` is active.
+- **Portal navigation, theme sync & WCAG 2.2 AA contrast auditing (#375, #376, #377, #381, #386, #388)**: unified portal navigation, theme/contrast synchronization, build-time docs manifest, full-width topbar layout with priority-plus overflow menu, expanded footer hit areas with zh-CN ecosystem labels, desktop scroll-ruler `aria-controls`, semantic `--line-control` token, and SVG/control-border contrast checks in `tools/check_contrast.py`.
+
+### Performance
+- **Parallel Arrow C Stream batch decoding (#387)**: parallelized multi-message Arrow stream batch decoding through centralized Rayon dispatch in `gribx-core` (`6.37×` faster point extraction and `1.25×` faster stream decode with `−86%` RSS delta in paired benchmarks).
+- **Bounded per-store HTTP keep-alive pool in `GribManifestStore` (#384)**: added a bounded LIFO connection pool capped at `max_concurrency` with pickle/`os.fork()` PID safety and TLS EOF retry (`11.7×` sequential / `2.5–2.9×` concurrent speedup while holding socket count within `max_concurrency`).
+- **Non-blocking async remote offload (#378)**: offloaded blocking decode and disk I/O inside async remote APIs via `asyncio.to_thread`.
+
+### Fixed
+- **Non-finite coordinate handling in nearest-point lookups (#391, #393)**: skipped non-finite coordinates, hardened query validation, and routed `FieldList.to_pandas` through Rust partial nearest-point decode (closes `#385`), and applied matching finite-only selection and validation in `hypercube._nearest_grid_point_indices` (closes `#392`).
+
+### Changed
+- **Internal deduplication & CI hardening (#362, #364, #365, #382, #383)**: unified `i64` and `i128` bitmap scaling into a generic helper in `gribx-core`, added `build_sdist` unpacked rebuild verification and guardrails, resolved verified base refs for `hygiene-check` on non-PR events, added diff-aware contrast routing to `tools/fast_verify.py`, and added concurrency control to `eccodes-sync`.
+
 ## [0.9.0] - 2026-12-31
 
 ### Added
