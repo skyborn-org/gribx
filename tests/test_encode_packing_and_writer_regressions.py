@@ -386,3 +386,108 @@ def test_encode_writable_concurrent_mutation_and_readonly_pin_safety(
                 np.testing.assert_allclose(vals, 260.0, rtol=0.0, atol=0.0)
         finally:
             shrinker.join()
+
+
+def test_writer_paths_preserve_masked_array_nan_bitmap(tmp_path: Path) -> None:
+    grid_meta = dict(
+        gridType="regular_ll",
+        latitudeOfFirstGridPointInDegrees=10.0,
+        latitudeOfLastGridPointInDegrees=0.0,
+        longitudeOfFirstGridPointInDegrees=0.0,
+        longitudeOfLastGridPointInDegrees=10.0,
+        shortName="t",
+        typeOfLevel="surface",
+        level=0,
+    )
+    mask_2x2 = np.array([[False, False], [False, True]], dtype=bool)
+    ma_f64 = np.ma.array([[1.0, 2.0], [3.0, 9999.0]], mask=mask_2x2, dtype=np.float64)
+    ma_f32 = np.ma.array([[1.0, 2.0], [3.0, 9999.0]], mask=mask_2x2, dtype=np.float32)
+    ma_i64 = np.ma.array([[1, 2], [3, 9999]], mask=mask_2x2, dtype=np.int64)
+    expected = np.array([1.0, 2.0, 3.0, np.nan], dtype=np.float64)
+
+    # 1. encode_grib2 across float64, float32, and int64 MaskedArrays
+    for ma_case in (ma_f64, ma_f32, ma_i64):
+        raw = gribx.encode_grib2(ma_case, **grid_meta)
+        idx = gribx.GribIndex.from_bytes(raw)
+        assert idx.meta_one(0)["bitmapPresent"] == 1
+        got = idx.decode_one(0, dtype="float64")
+        np.testing.assert_allclose(got, expected, atol=1e-4, equal_nan=True)
+
+    # 2. GribWriter.write
+    write_path = tmp_path / "masked_write.grib2"
+    with gribx.GribWriter(write_path) as w:
+        w.write(ma_f64, **grid_meta)
+    idx_w = gribx.GribIndex.open(str(write_path))
+    assert idx_w.meta_one(0)["bitmapPresent"] == 1
+    np.testing.assert_allclose(idx_w.decode_one(0, dtype="float64"), expected, atol=1e-4, equal_nan=True)
+
+    # 3. GribWriter.write_batch (both 3D MaskedArray fast path and sequence of MaskedArrays)
+    masked_3d = np.ma.array(
+        [
+            [[1.0, 2.0], [3.0, 9999.0]],
+            [[4.0, 9999.0], [6.0, 7.0]],
+        ],
+        mask=[
+            [[False, False], [False, True]],
+            [[False, True], [False, False]],
+        ],
+        dtype=np.float64,
+    )
+    nd_out_path = tmp_path / "masked_nd_out.grib2"
+    with gribx.GribWriter(nd_out_path) as w:
+        w.write_batch(masked_3d, [dict(grid_meta, step=0), dict(grid_meta, step=6)])
+    idx_bnd = gribx.GribIndex.open(str(nd_out_path))
+    assert len(idx_bnd) == 2
+    assert idx_bnd.meta_one(0)["bitmapPresent"] == 1
+    assert idx_bnd.meta_one(1)["bitmapPresent"] == 1
+    np.testing.assert_allclose(idx_bnd.decode_one(0, dtype="float64"), expected, atol=1e-4, equal_nan=True)
+    np.testing.assert_allclose(
+        idx_bnd.decode_one(1, dtype="float64"),
+        np.array([4.0, np.nan, 6.0, 7.0], dtype=np.float64),
+        atol=1e-4,
+        equal_nan=True,
+    )
+
+    seq_out_path = tmp_path / "masked_seq_out.grib2"
+    with gribx.GribWriter(seq_out_path) as w:
+        w.write_batch(
+            [ma_f64, ma_i64],
+            [
+                dict(grid_meta, packing="simple", bits_per_value=16, step=0),
+                dict(grid_meta, packing="ieee", bits_per_value=64, step=6),
+            ],
+        )
+    idx_bseq = gribx.GribIndex.open(str(seq_out_path))
+    assert len(idx_bseq) == 2
+    for msg_i in range(2):
+        assert idx_bseq.meta_one(msg_i)["bitmapPresent"] == 1
+        np.testing.assert_allclose(
+            idx_bseq.decode_one(msg_i, dtype="float64"), expected, atol=1e-4, equal_nan=True
+        )
+
+    tpl_out_path = tmp_path / "masked_tpl_out.grib2"
+    with gribx.GribWriter(tpl_out_path) as w:
+        w.write_batch([ma_f64, ma_i64], template=write_path)
+    idx_btpl = gribx.GribIndex.open(str(tpl_out_path))
+    assert len(idx_btpl) == 2
+    for msg_i in range(2):
+        assert idx_btpl.meta_one(msg_i)["bitmapPresent"] == 1
+        np.testing.assert_allclose(
+            idx_btpl.decode_one(msg_i, dtype="float64"), expected, atol=1e-4, equal_nan=True
+        )
+
+    # 4. to_grib with MaskedArray-backed DataArray
+    da = xr.DataArray(
+        ma_f64,
+        dims=("latitude", "longitude"),
+        coords={
+            "latitude": np.array([10.0, 0.0], dtype=np.float64),
+            "longitude": np.array([0.0, 10.0], dtype=np.float64),
+        },
+        name="t",
+    )
+    togrib_path = tmp_path / "masked_togrib.grib2"
+    gribx.to_grib(da, togrib_path)
+    idx_tg = gribx.GribIndex.open(str(togrib_path))
+    assert idx_tg.meta_one(0)["bitmapPresent"] == 1
+    np.testing.assert_allclose(idx_tg.decode_one(0, dtype="float64"), expected, atol=1e-4, equal_nan=True)

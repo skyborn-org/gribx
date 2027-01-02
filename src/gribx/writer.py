@@ -1369,8 +1369,10 @@ def _extract_write_groups(
     return [(_extract_grib_attrs(ds.attrs), selected_items)]
 
 
-def _contiguous_float_array(raw: np.ndarray, *, bits_per_value: int | None) -> np.ndarray:
-    """Return a C-contiguous ``float32`` or ``float64`` view/copy without unnecessary f32->f64 promotion."""
+def _contiguous_float_array(values: Any, *, bits_per_value: int | None) -> np.ndarray:
+    """Return a C-contiguous ``float32`` or ``float64`` view/copy, filling MaskedArray masks with NaN."""
+    is_masked = np.ma.isMaskedArray(values)
+    raw = values if is_masked else np.asarray(values)
     target_dtype = (
         np.float32
         if (
@@ -1380,6 +1382,8 @@ def _contiguous_float_array(raw: np.ndarray, *, bits_per_value: int | None) -> n
         )
         else np.float64
     )
+    if is_masked:
+        raw = np.ma.filled(values.astype(target_dtype, copy=False), np.nan)
     return np.ascontiguousarray(raw, dtype=target_dtype)
 
 
@@ -1544,7 +1548,6 @@ def _encode_kwargs_from_meta(meta: dict[str, Any]) -> tuple[dict[str, Any], dict
 
 def encode_grib2(values: Any, **meta: Any) -> bytes:
     """Encode a NumPy array and metadata keyword arguments into one raw GRIB1/GRIB2 message."""
-    raw = np.asarray(values)
     clean_meta, enc = _encode_kwargs_from_meta(meta)
     pdt_num = clean_meta.get("productDefinitionTemplateNumber")
     if (
@@ -1558,7 +1561,7 @@ def encode_grib2(values: Any, **meta: Any) -> bytes:
             "4.99-4.104; use GribWriter or to_grib()"
         )
     bpv = enc["bits_per_value"]
-    arr = _contiguous_float_array(raw, bits_per_value=bpv)
+    arr = _contiguous_float_array(values, bits_per_value=bpv)
     edition = enc["edition"]
     if edition not in (1, 2):
         raise ValueError(f"unsupported GRIB edition {edition!r}, expected 1 or 2")
@@ -1839,8 +1842,7 @@ def _prepare_var_fields(
 
     header_dims = tuple(d for d in da.dims if d not in spatial_dims)
     da_ordered = da.transpose(*(header_dims + spatial_dims))
-    raw_vals = np.asarray(da_ordered.values)
-    arr_np = _contiguous_float_array(raw_vals, bits_per_value=bits_per_value)
+    arr_np = _contiguous_float_array(da_ordered.values, bits_per_value=bits_per_value)
 
     # Pre-extract scalar coordinates not in header_dims
     scalar_time = (
@@ -2930,7 +2932,6 @@ class GribWriter:
     def write(self, values: Any, **meta: Any) -> int:
         """Encode and stream a single GRIB1/GRIB2 message."""
         self._ensure_open()
-        raw = np.asarray(values)
         call_meta = dict(self._grib_keys)
         call_meta.update(meta)
 
@@ -2978,7 +2979,7 @@ class GribWriter:
         defs_list = enc["definitions_path"] if "definitions_path" in call_meta else self._definitions_path
         ko = self._merge_key_overrides(enc["key_overrides"])
 
-        arr = _contiguous_float_array(raw, bits_per_value=bpv)
+        arr = _contiguous_float_array(values, bits_per_value=bpv)
         if not has_tpl:
             _infer_array_grid_meta(arr, clean_meta)
 
@@ -3298,7 +3299,7 @@ class GribWriter:
                         ):
                             m["Ny"], m["Nx"] = int(spatial_shape[0]), int(spatial_shape[1])
             elif call_tpl_path is not None:
-                arrays = [_contiguous_float_array(np.asarray(v), bits_per_value=common_bpv) for v in vals_seq]
+                arrays = [_contiguous_float_array(v, bits_per_value=common_bpv) for v in vals_seq]
                 if len({a.size for a in arrays}) == 1:
                     can_use_contiguous = True
                     arr_2d = np.ascontiguousarray(np.stack([a.ravel() for a in arrays], axis=0))
@@ -3344,7 +3345,7 @@ class GribWriter:
         batch_items: list[tuple[tuple[Any, ...], int | None, list[str] | None]] = []
         for v_raw, r in zip(src_vals, rows):
             row_tmpl = r["template"] if r["template"] is not None else call_tpl_bytes
-            arr = _contiguous_float_array(np.asarray(v_raw), bits_per_value=r["bpv"])
+            arr = _contiguous_float_array(v_raw, bits_per_value=r["bpv"])
             if (
                 row_tmpl is None
                 and self._template_bytes is None
