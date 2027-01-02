@@ -3261,6 +3261,7 @@ mod tests {
             j_scans_positively: true,
             j_points_are_consecutive: false,
             alternative_row_scanning: false,
+            uv_relative_to_grid: false,
         };
         let (sn_lats, sn_lons) = rgg_sn_ew.latlons().unwrap();
         assert_eq!(sn_lats.len(), 24);

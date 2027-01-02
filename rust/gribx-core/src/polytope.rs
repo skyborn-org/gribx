@@ -766,7 +766,6 @@ fn plan_intervals_reduced_gg(
         msg: format!("{} missing pl array", grid.grid_type),
     })?;
     let full_lats = gaussian_latitudes(trunc)?;
-    let nv = grid.number_of_points;
 
     let lat_first = grid.lat_first.unwrap_or(full_lats[0]);
     let lon_first = normalise_longitude(grid.lon_first.unwrap_or(0.0));

@@ -4961,7 +4961,7 @@ mod tests {
             grid_type: "reduced_gg".to_string(),
             number_of_points: total_global,
             n: Some(16),
-            pl: Some(pl_global.clone()),
+            pl: Some(Arc::from(pl_global.clone())),
             lat_first: Some(full_lats[31]),
             lat_last: Some(full_lats[0]),
             lon_first: Some(342.0),
@@ -4971,11 +4971,11 @@ mod tests {
             ..GridInfo::default()
         };
         let (lats, lons) = match build_grid_coordinates(&g_global).unwrap() {
-            GridCoordinates::PointList {
+            GridCoordinates::Reduced1D {
                 latitudes,
                 longitudes,
             } => (latitudes, longitudes),
-            other => panic!("expected PointList, got {other:?}"),
+            other => panic!("expected Reduced1D, got {other:?}"),
         };
         assert_eq!(lats.len(), total_global);
         for row in 0..32 {
@@ -4988,7 +4988,7 @@ mod tests {
             }
         }
 
-        // Cross-module parity: polytope bbox and nearest_points_with_stats
+        // Cross-module parity: polytope bbox and find_nearest_candidates
         let plan =
             crate::polytope::plan_bbox_ranges(&g_global, -90.0, 90.0, 0.0, 360.0, true).unwrap();
         assert_eq!(plan.total_points, total_global);
@@ -5004,7 +5004,7 @@ mod tests {
         }
 
         let near =
-            crate::nearest::nearest_points_with_stats(&g_global, full_lats[30], 342.0, 1, None)
+            crate::nearest::find_nearest_candidates(&g_global, full_lats[30], 342.0, 1, None)
                 .unwrap();
         assert_eq!(near[0].index, 20);
         assert!((near[0].lat - lats[20]).abs() < 1e-12);
@@ -5016,7 +5016,7 @@ mod tests {
             grid_type: "reduced_gg".to_string(),
             number_of_points: 12,
             n: Some(16),
-            pl: Some(sub_pl),
+            pl: Some(Arc::from(sub_pl)),
             lat_first: Some(full_lats[25]),
             lat_last: Some(full_lats[22]),
             lon_first: Some(30.0),
@@ -5026,11 +5026,11 @@ mod tests {
             ..GridInfo::default()
         };
         let (sub_lats, sub_lons) = match build_grid_coordinates(&g_sub).unwrap() {
-            GridCoordinates::PointList {
+            GridCoordinates::Reduced1D {
                 latitudes,
                 longitudes,
             } => (latitudes, longitudes),
-            other => panic!("expected PointList, got {other:?}"),
+            other => panic!("expected Reduced1D, got {other:?}"),
         };
         assert_eq!(sub_lats.len(), 12);
         for row in 0..4 {
