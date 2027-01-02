@@ -7,6 +7,7 @@ import itertools
 import logging
 import math
 import os
+import tempfile
 import warnings
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, overload
@@ -1451,13 +1452,21 @@ def _classify_template(
 
 def _write_jump_info_sidecar(sidecar_path: str | os.PathLike[str], jump_infos: list[JumpInfo]) -> None:
     """Atomically write a ``JumpInfo`` JSON sidecar file."""
-    sidecar_p = os.fspath(sidecar_path)
+    sidecar_p = os.fsdecode(os.fspath(sidecar_path))
     parent = os.path.dirname(sidecar_p) or "."
     base = os.path.basename(sidecar_p)
-    tmp_p = os.path.join(parent, f".{base}.tmp.{os.getpid()}")
-    with open(tmp_p, "w", encoding="utf-8") as fh:
-        fh.write(JumpInfo.sidecar_to_json(jump_infos))
-    os.replace(tmp_p, sidecar_p)
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_p = tempfile.mkstemp(prefix=f".{base}.tmp.", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(JumpInfo.sidecar_to_json(jump_infos))
+        os.replace(tmp_p, sidecar_p)
+    except BaseException:
+        try:
+            os.unlink(tmp_p)
+        except OSError:
+            pass
+        raise
 
 
 def _encode_kwargs_from_meta(meta: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:

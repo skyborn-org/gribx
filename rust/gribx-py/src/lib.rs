@@ -409,22 +409,44 @@ impl PyJumpInfo {
 }
 
 fn atomic_write_string(path: &Path, content: &str) -> PyResult<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|e| PyIOError::new_err(e.to_string()))?;
     let fname = path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("jump_info");
-    let tmp_path = parent.join(format!(".{fname}.tmp.{}", std::process::id()));
-    {
-        let mut f = fs::File::create(&tmp_path).map_err(|e| PyIOError::new_err(e.to_string()))?;
-        f.write_all(content.as_bytes())
-            .map_err(|e| PyIOError::new_err(e.to_string()))?;
-        f.flush().map_err(|e| PyIOError::new_err(e.to_string()))?;
+    let pid = std::process::id();
+    let (tmp_path, mut file) = loop {
+        let seq = NEXT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{fname}.tmp.{pid}.{seq}"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => break (candidate, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(PyIOError::new_err(e.to_string())),
+        }
+    };
+
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(content.as_bytes())?;
+        file.flush()?;
+        drop(file);
+        fs::rename(&tmp_path, path)
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(PyIOError::new_err(e.to_string()));
     }
-    fs::rename(&tmp_path, path).map_err(|e| PyIOError::new_err(e.to_string()))?;
     Ok(())
 }
 

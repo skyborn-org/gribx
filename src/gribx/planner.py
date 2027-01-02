@@ -952,10 +952,20 @@ def _resolve_per_worker_chunk_budget(
         if src.get("wavefront_bytes") is not None:
             wavefront_cap = max(1, int(src["wavefront_bytes"]))
         if explicit_total is None:
-            if src.get("per_worker_budget_bytes") is not None and num_workers is None:
-                per_worker_budget = max(1, int(src["per_worker_budget_bytes"]))
-            elif src.get("budget_bytes") is not None:
-                explicit_total = max(1, int(src["budget_bytes"]))
+            pw_raw = src.get("per_worker_budget_bytes")
+            if pw_raw is None:
+                pw_raw = src.get("budget_bytes")
+            if pw_raw is not None:
+                src_pw = max(1, int(pw_raw))
+                src_workers = src.get("num_workers")
+                if num_workers is None or (src_workers is not None and int(src_workers) == eff_workers):
+                    per_worker_budget = src_pw
+                elif src.get("max_mem_bytes") is not None:
+                    explicit_total = max(1, int(src["max_mem_bytes"]))
+                elif src_workers is not None:
+                    explicit_total = max(1, src_pw * max(1, int(src_workers)))
+                else:
+                    per_worker_budget = src_pw
             elif src.get("max_mem_bytes") is not None:
                 explicit_total = max(1, int(src["max_mem_bytes"]))
 

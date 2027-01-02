@@ -488,6 +488,22 @@ fn build_buf_meta(shape: &[i64], elem_strides: &[i64], itemsize: usize) -> PyRes
     Ok((b_shape.into_boxed_slice(), b_strides.into_boxed_slice()))
 }
 
+fn is_f_contiguous_c_shape(shape: &[i64]) -> bool {
+    let mut non_unit_dims = 0usize;
+    for &d in shape {
+        if d == 0 {
+            return true;
+        }
+        if d > 1 {
+            non_unit_dims += 1;
+            if non_unit_dims >= 2 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn compute_elem_count(shape: &[i64]) -> usize {
     shape.iter().fold(1usize, |acc, &d| {
         acc.saturating_mul(usize::try_from(d).unwrap_or(0))
@@ -669,6 +685,13 @@ impl GribDlpackBuffer {
         }
         if (flags & ffi::PyBUF_WRITABLE) != 0 {
             return Err(PyBufferError::new_err("GribDlpackBuffer view is read-only"));
+        }
+        if (flags & ffi::PyBUF_F_CONTIGUOUS) == ffi::PyBUF_F_CONTIGUOUS
+            && !is_f_contiguous_c_shape(&slf.shape)
+        {
+            return Err(PyBufferError::new_err(
+                "GribDlpackBuffer view is C-contiguous and not Fortran-contiguous",
+            ));
         }
         let Some(pep3118_fmt) = slf.storage.pep3118_format() else {
             return Err(PyBufferError::new_err(
