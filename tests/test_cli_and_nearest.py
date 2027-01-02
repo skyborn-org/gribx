@@ -551,7 +551,8 @@ def test_cli_subcommands_nearest_count_set_getdata_stats_tonetcdf(tmp_path: Path
 
     # 6. to-netcdf (when xarray + netcdf backend available)
     has_nc = any(
-        __import__("importlib.util").util.find_spec(m) is not None for m in ("netCDF4", "h5netcdf", "scipy")
+        __import__("importlib.util").util.find_spec(m) is not None
+        for m in ("netcdfrust", "netCDF4", "h5netcdf", "scipy")
     )
     if has_nc:
         nc_out = tmp_path / "out.nc"

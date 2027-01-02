@@ -1206,13 +1206,24 @@ def _cmd_stats(args: argparse.Namespace) -> int:
     return 0
 
 
-def _pick_netcdf_engine(requested: str | None) -> str:
+_NETCDF_ENGINES: tuple[tuple[str, str], ...] = (
+    ("netcdfrust", "netcdf-rust"),
+    ("netCDF4", "netcdf4"),
+    ("h5netcdf", "h5netcdf"),
+    ("scipy", "scipy"),
+)
+_NETCDF_ENGINE_CHOICES: tuple[str, ...] = tuple(eng for _, eng in _NETCDF_ENGINES)
+
+
+def _pick_netcdf_engine(requested: str | None, *, command: str = "to-netcdf") -> str:
     if requested is not None:
         return requested
-    for mod_name, eng_name in (("netCDF4", "netcdf4"), ("h5netcdf", "h5netcdf"), ("scipy", "scipy")):
+    for mod_name, eng_name in _NETCDF_ENGINES:
         if importlib.util.find_spec(mod_name) is not None:
             return eng_name
-    raise RuntimeError("to-netcdf requires a NetCDF backend (install 'netCDF4', 'h5netcdf', or 'scipy')")
+    raise RuntimeError(
+        f"{command} requires a NetCDF backend (install 'netcdf-rust', 'netCDF4', 'h5netcdf', or 'scipy')"
+    )
 
 
 _SIMPLE_FBK_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -1283,6 +1294,23 @@ def _resolve_netcdf_compression(args: argparse.Namespace) -> tuple[str, int | No
     return "auto", None
 
 
+def _prepare_netcdf_rust_dataset(ds: Any, xr: Any) -> Any:
+    """Attach CF ``coordinates`` attrs so non-dimension coords round-trip via netcdf-rust."""
+    encode_coords = getattr(getattr(xr, "conventions", None), "encode_dataset_coordinates", None)
+    if encode_coords is None:
+        return ds
+    encoded_vars, encoded_attrs = encode_coords(ds)
+    ds_out = ds.copy(deep=False)
+    for name in ds_out.data_vars:
+        if "coordinates" not in ds_out[name].attrs:
+            coords_attr = encoded_vars[name].attrs.get("coordinates")
+            if coords_attr:
+                ds_out[name] = ds_out[name].assign_attrs(coordinates=coords_attr)
+    if "coordinates" not in ds_out.attrs and "coordinates" in encoded_attrs:
+        ds_out.attrs = {**ds_out.attrs, "coordinates": encoded_attrs["coordinates"]}
+    return ds_out
+
+
 def _cmd_to_netcdf(args: argparse.Namespace) -> int:
     if args.output is not None:
         output_path = args.output
@@ -1296,7 +1324,7 @@ def _cmd_to_netcdf(args: argparse.Namespace) -> int:
     except ImportError as exc:  # pragma: no cover
         raise RuntimeError("to-netcdf requires xarray to be installed") from exc
 
-    engine = _pick_netcdf_engine(args.engine)
+    engine = _pick_netcdf_engine(args.engine, command="to-netcdf")
     comp_codec, comp_level = _resolve_netcdf_compression(args)
     where_clauses = _normalize_where_clauses(args.where)
     simple_fbk = _try_extract_simple_fbk(where_clauses)
@@ -1334,9 +1362,27 @@ def _cmd_to_netcdf(args: argparse.Namespace) -> int:
             )
             progress.update(0)
             encoding: dict[str, dict[str, Any]] | None = None
-            if comp_codec == "zlib" and comp_level is not None and engine in ("netcdf4", "h5netcdf"):
+            if (
+                comp_codec == "zlib"
+                and comp_level is not None
+                and engine in ("netcdf-rust", "netcdf4", "h5netcdf")
+            ):
                 encoding = {str(v): {"zlib": True, "complevel": int(comp_level)} for v in ds.data_vars}
-            ds.to_netcdf(tmp_name, engine=cast(Any, engine), encoding=encoding)
+            if engine == "netcdf-rust":
+                try:
+                    import netcdfrust
+                except ImportError as exc:
+                    raise RuntimeError(
+                        "to-netcdf with --engine netcdf-rust requires 'netcdf-rust' to be installed"
+                    ) from exc
+                netcdfrust.to_netcdf(
+                    _prepare_netcdf_rust_dataset(ds, xr),
+                    tmp_name,
+                    encoding=encoding,
+                    atomic=False,
+                )
+            else:
+                ds.to_netcdf(tmp_name, engine=cast(Any, engine), encoding=encoding)
             progress.finish(len(var_names))
         finally:
             ds.close()
@@ -1404,7 +1450,7 @@ def _cmd_from_netcdf(args: argparse.Namespace) -> int:
 
     from .writer import to_grib
 
-    engine = _pick_netcdf_engine(args.engine)
+    engine = _pick_netcdf_engine(args.engine, command="from-netcdf")
     target = Path(output_path)
     parent = target.parent if str(target.parent) else Path(".")
     parent.mkdir(parents=True, exist_ok=True)
@@ -2149,9 +2195,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_nc.add_argument(
         "-w", "--where", action="append", default=[], help="Filter expression (e.g. key=value)."
     )
-    p_nc.add_argument(
-        "--engine", default=None, choices=["netcdf4", "h5netcdf", "scipy"], help="NetCDF backend."
-    )
+    p_nc.add_argument("--engine", default=None, choices=list(_NETCDF_ENGINE_CHOICES), help="NetCDF backend.")
     p_nc.add_argument("-q", "--quiet", action="store_true", help="Suppress summary line.")
     _apply_subcommand_spec(p_nc, "to-netcdf")
     p_nc.set_defaults(func=_cmd_to_netcdf)
@@ -2161,9 +2205,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_fnc.add_argument("input_path", help="Input NetCDF file path.")
     p_fnc.add_argument("output_path", nargs="?", default=None, help="Output GRIB file path.")
     p_fnc.add_argument("-o", "--output", default=None, help="Explicit output GRIB path (written atomically).")
-    p_fnc.add_argument(
-        "--engine", default=None, choices=["netcdf4", "h5netcdf", "scipy"], help="NetCDF backend."
-    )
+    p_fnc.add_argument("--engine", default=None, choices=list(_NETCDF_ENGINE_CHOICES), help="NetCDF backend.")
     p_fnc.add_argument(
         "-v", "--var", action="append", default=[], help="Variable name(s) to encode (repeatable)."
     )

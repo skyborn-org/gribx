@@ -148,5 +148,7 @@ module = [
     "zarr.*",
     "pandas",
     "pandas.*",
+    "netcdfrust",
+    "netcdfrust.*",
 ]
 ignore_missing_imports = true

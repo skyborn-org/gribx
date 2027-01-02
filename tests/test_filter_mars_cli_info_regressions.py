@@ -236,7 +236,9 @@ def test_cli_to_netcdf_boolean_or_and_repack_set_keys_literal_path(tmp_path: Pat
     assert all(r["centre"] == "ecmf" for r in insp_cli)
 
     # 2. to-netcdf -w with boolean 'or' must match both t and u (never empty NetCDF).
-    has_nc = any(importlib.util.find_spec(m) is not None for m in ("netCDF4", "h5netcdf", "scipy"))
+    has_nc = any(
+        importlib.util.find_spec(m) is not None for m in ("netcdfrust", "netCDF4", "h5netcdf", "scipy")
+    )
     if importlib.util.find_spec("xarray") is not None and has_nc:
         import xarray as xr
 
