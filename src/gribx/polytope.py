@@ -191,15 +191,13 @@ def _open_filtered_index(
 ) -> tuple[GribIndex, bool]:
     if isinstance(src_item, GribIndex):
         return src_item, False
-    rust_fbk: dict[str, Any] = {}
-    py_fbk: dict[str, Any] = {}
     if fbk:
         from .fieldlist import _split_filters_for_rust
 
         rust_fbk, py_fbk = _split_filters_for_rust(fbk)
-    pushdown_fbk = rust_fbk if (rust_fbk and not py_fbk) else None
-    if pushdown_fbk:
-        rust_fbk = pushdown_fbk
+    else:
+        rust_fbk, py_fbk = {}, {}
+    if rust_fbk and not py_fbk:
         if isinstance(src_item, str):
             return (
                 GribIndex.open(
