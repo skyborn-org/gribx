@@ -717,8 +717,9 @@ def test_jump_info_sidecar_atomic_temp_creation_cleanup_and_concurrency(
 
     ds = _make_sample_dataset()
     src = tmp_path / "sidecar_src.grib2"
-    gribx.to_grib(ds, src, packing="grid_simple", bits_per_value=16)
+    gribx.to_grib(ds, src, packing="grid_complex", bits_per_value=16)
     ji_list = gribx.GribIndex.open(str(src)).build_jump_infos()
+    assert len(ji_list) > 0
 
     # 1. Creates missing parent directory and cleans up unique temp files
     nested_dir = tmp_path / "nested" / "sub"
