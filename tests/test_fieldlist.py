@@ -2222,8 +2222,8 @@ def test_to_pandas_nearest_point_preserves_distinct_coords_sharing_flat_index(tm
         **grid_a,
         "latitudeOfFirstGridPointInDegrees": 40.0,
         "latitudeOfLastGridPointInDegrees": 42.0,
-        "longitudeOfFirstGridPointInDegrees": 100.0,
-        "longitudeOfLastGridPointInDegrees": 102.0,
+        "longitudeOfFirstGridPointInDegrees": 15.0,
+        "longitudeOfLastGridPointInDegrees": 17.0,
     }
     vals_a = np.arange(100.0, 109.0, dtype=np.float64)
     vals_b = np.arange(200.0, 209.0, dtype=np.float64)
@@ -2241,9 +2241,11 @@ def test_to_pandas_nearest_point_preserves_distinct_coords_sharing_flat_index(tm
     )
 
     fl = gribx.open_fieldlist(path)
-    df = fl.to_pandas(latitude=50.0, longitude=10.0, columns="level")
+    assert fl[0].grib_index.nearest_point(fl[0].index, 35.0, 5.0)[0] == 0
+    assert fl[1].grib_index.nearest_point(fl[1].index, 35.0, 5.0)[0] == 0
+    df = fl.to_pandas(latitude=35.0, longitude=5.0, columns="level")
     assert isinstance(df, pd.DataFrame)
     assert list(df["level"]) == [850, 500]
     np.testing.assert_allclose(df["lat"].to_numpy(), [50.0, 40.0])
-    np.testing.assert_allclose(df["lon"].to_numpy(), [10.0, 100.0])
+    np.testing.assert_allclose(df["lon"].to_numpy(), [10.0, 15.0])
     np.testing.assert_allclose(df["value"].to_numpy(), [100.0, 200.0], atol=1e-3)
